@@ -167,13 +167,18 @@ static void sw_close(hs_conn_t *c, int err) {
 static void sw_update(hs_swarm_t *sw, const uint8_t *topic, int peers) {
   printf("SWARM_UPDATE found=%d peers=%d announces=%u\n", peers, sw->npeers, (unsigned) sw->stats.announces);
 }
+static void sw_failed(hs_swarm_t *sw, const uint8_t *pk, int err, int attempt) {
+  char h[65];
+  hexs(pk, 32, h);
+  printf("SWARM_FAIL %s %s attempt=%d\n", h, hs_strerror(err), attempt);
+}
 static hs_timer_t swarm_timer;
 static void on_swarm_timer(hs_timer_t *t) {
   int open = 0;
   for (int i = 0; i < swarm.npeers; i++) open += swarm.peers[i].conn->state == HS_CONN_OPEN;
-  printf("SWARM_SUMMARY open=%d peers=%d hellos=%d client_opened=%u server_opened=%u duplicates=%u failed=%u\n", open,
+  printf("SWARM_SUMMARY open=%d peers=%d hellos=%d client_opened=%u server_opened=%u duplicates=%u failed=%u retries=%u\n", open,
          swarm.npeers, hellos, (unsigned) swarm.stats.client_opened, (unsigned) swarm.stats.server_opened,
-         (unsigned) swarm.stats.duplicates, (unsigned) swarm.stats.failed);
+         (unsigned) swarm.stats.duplicates, (unsigned) swarm.stats.failed, (unsigned) swarm.stats.retries);
   exit_code = 0;
   hs_loop_stop(&loop);
 }
@@ -234,7 +239,7 @@ int main(int argc, char **argv) {
   if (strcmp(mode, "swarm") == 0) {
     uint8_t topic[32];
     hs_hash(topic, (const uint8_t *) argv[3], strlen(argv[3]));
-    hs_swarm_callbacks_t swcb = {.on_connection = sw_conn, .on_update = sw_update};
+    hs_swarm_callbacks_t swcb = {.on_connection = sw_conn, .on_update = sw_update, .on_connect_failed = sw_failed};
     hs_conn_callbacks_t ccb = {.on_open = sw_open, .on_data = sw_data, .on_close = sw_close};
     hs_swarm_init(&swarm, &hd, &kp, &swcb, &ccb, NULL);
     if (getenv("HS_SWARM_REFRESH")) swarm.refresh_ms = atoi(getenv("HS_SWARM_REFRESH"));

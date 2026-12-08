@@ -53,5 +53,6 @@ peers=$(echo $names | wc -w)
 nr=$(grep -c random "$OUT/nat.txt")
 expect=$(( peers * (peers - 1) - nr * (nr - 1) ))
 echo "MESH peers=$peers hellos_received=$total expected_max=$expect (excludes random<->random)"
+echo "connect failures by reason:"; grep -ah SWARM_FAIL "$OUT"/*.log | tr -d '\r' | awk '{print $3}' | sort | uniq -c
 grep -ah HS_HEAP "$OUT"/esp*.log | tr -d '\r' | grep -o 'min=[0-9]*' | cut -d= -f2 | sort -n | head -1 | sed 's/^/esp32 heap min=/'
 pkill -f qemu-system-xtensa

@@ -13,6 +13,8 @@
 #define HS_SWARM_MAX_PEERS 16
 #endif
 #define HS_SWARM_REFRESH_MS (10 * 60 * 1000)
+#define HS_SWARM_MAX_RETRY 3       // reconnect attempts after a failed connect (1 s, 5 s, 15 s + jitter)
+#define HS_SWARM_MAX_BUSY_RETRY 12 // extra attempts (every 20-40 s) while the peer answers "try later"
 
 typedef struct hs_swarm_s hs_swarm_t;
 
@@ -23,6 +25,8 @@ typedef struct {
   void (*on_connection)(hs_swarm_t *sw, hs_conn_t *c);
   // A topic finished a lookup/announce round (peers = records seen in this round)
   void (*on_update)(hs_swarm_t *sw, const uint8_t topic[32], int peers);
+  // An outgoing connection failed before opening (optional, for diagnostics)
+  void (*on_connect_failed)(hs_swarm_t *sw, const uint8_t public_key[32], int err, int attempt);
 } hs_swarm_callbacks_t;
 
 typedef struct {
@@ -41,6 +45,14 @@ typedef struct {
   hs_conn_t *conn;
 } hs_swarm_peer_t;
 
+typedef struct {
+  bool used;
+  uint8_t public_key[32];
+  int attempts;
+  int busy;
+  uint64_t retry_at;
+} hs_swarm_retry_t;
+
 struct hs_swarm_s {
   hs_hyperdht_t *hd;
   hs_keypair_t keypair;
@@ -52,9 +64,11 @@ struct hs_swarm_s {
   hs_swarm_topic_t topics[HS_SWARM_MAX_TOPICS];
   hs_swarm_peer_t peers[HS_SWARM_MAX_PEERS];
   int npeers;
+  hs_swarm_retry_t retries[HS_SWARM_MAX_PEERS];
+  hs_timer_t retry_timer;
   uint32_t refresh_ms;
   struct {
-    uint32_t client_opened, server_opened, duplicates, failed, announces;
+    uint32_t client_opened, server_opened, duplicates, failed, retries, announces;
   } stats;
 };
 

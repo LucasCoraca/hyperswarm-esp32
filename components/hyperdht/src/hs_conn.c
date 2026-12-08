@@ -497,7 +497,7 @@ static void round_punch(hs_conn_t *c) {
   bool random = p->remote_firewall >= HS_FIREWALL_RANDOM || p->firewall >= HS_FIREWALL_RANDOM;
   if (random && (c->hd->random_punches >= 1 || hs_now_ms() - c->hd->last_random_punch < 20000) &&
       c->hd->last_random_punch != 0) {
-    hs__conn_fail(c, HS_E_HOLEPUNCH_ABORTED); // no relay available to wait on
+    hs__conn_fail(c, HS_E_PEER_BUSY); // our own random punch budget is used up: try later
     return;
   }
   hs_holepunch_payload_t pl;

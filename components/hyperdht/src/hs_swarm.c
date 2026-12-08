@@ -37,10 +37,86 @@ static bool peer_add(hs_swarm_t *sw, const uint8_t *pk, hs_conn_t *c) {
   return true;
 }
 
+// ---- reconnect backoff ---------------------------------------------------------------------
+
+static const uint32_t BACKOFF_MS[HS_SWARM_MAX_RETRY] = {1000, 5000, 15000};
+
+static hs_swarm_retry_t *retry_find(hs_swarm_t *sw, const uint8_t *pk) {
+  for (int i = 0; i < HS_SWARM_MAX_PEERS; i++) {
+    if (sw->retries[i].used && memcmp(sw->retries[i].public_key, pk, 32) == 0) return &sw->retries[i];
+  }
+  return NULL;
+}
+
+static void retry_clear(hs_swarm_t *sw, const uint8_t *pk) {
+  hs_swarm_retry_t *r = retry_find(sw, pk);
+  if (r) r->used = false;
+}
+
+static void connect_to(hs_swarm_t *sw, const uint8_t *pk);
+
+static void retry_arm(hs_swarm_t *sw) {
+  uint64_t now = hs_now_ms(), next = 0;
+  for (int i = 0; i < HS_SWARM_MAX_PEERS; i++) {
+    hs_swarm_retry_t *r = &sw->retries[i];
+    if (r->used && r->retry_at && (!next || r->retry_at < next)) next = r->retry_at;
+  }
+  if (next) hs_timer_start(&sw->retry_timer, next > now ? (uint32_t) (next - now) : 0);
+}
+
+static void on_retry_timer(hs_timer_t *tm) {
+  hs_swarm_t *sw = tm->data;
+  uint64_t now = hs_now_ms();
+  for (int i = 0; i < HS_SWARM_MAX_PEERS; i++) {
+    hs_swarm_retry_t *r = &sw->retries[i];
+    if (!r->used || !r->retry_at || r->retry_at > now) continue;
+    r->retry_at = 0; // in flight; set again if it fails
+    sw->stats.retries++;
+    connect_to(sw, r->public_key);
+  }
+  retry_arm(sw);
+}
+
+// a connect we initiated failed: try again later, with backoff and jitter (the peer may be
+// rate limiting random-NAT punches, or the birthday punch just missed)
+static void retry_schedule(hs_swarm_t *sw, const uint8_t *pk, int err) {
+  hs_swarm_retry_t *r = retry_find(sw, pk);
+  if (!r) {
+    for (int i = 0; i < HS_SWARM_MAX_PEERS && !r; i++) {
+      if (!sw->retries[i].used) r = &sw->retries[i];
+    }
+    if (!r) return;
+    memset(r, 0, sizeof(*r));
+    r->used = true;
+    memcpy(r->public_key, pk, 32);
+  }
+  if (sw->cb.on_connect_failed) sw->cb.on_connect_failed(sw, pk, err, r->attempts + r->busy);
+  uint32_t base;
+  if (err == HS_E_PEER_BUSY) {
+    // random-NAT punches are rate limited to one per 20 s per node (on both ends), so a
+    // busy peer is retried on that time scale and does not use up the normal attempts
+    if (r->busy >= HS_SWARM_MAX_BUSY_RETRY) {
+      r->used = false;
+      return;
+    }
+    r->busy++;
+    base = 20000;
+  } else {
+    if (r->attempts >= HS_SWARM_MAX_RETRY || err == HS_E_DOUBLE_RANDOM_NAT) {
+      r->used = false; // give up until a lookup finds the peer again
+      return;
+    }
+    base = BACKOFF_MS[r->attempts++];
+  }
+  r->retry_at = hs_now_ms() + base + randombytes_uniform(base);
+  retry_arm(sw);
+}
+
 // ---- connection callbacks (forwarded to the application) ----------------------------------
 
 static void w_open(hs_conn_t *c) {
   hs_swarm_t *sw = c->swarm;
+  retry_clear(sw, c->remote_public_key);
   if (c->is_initiator) sw->stats.client_opened++;
   else sw->stats.server_opened++;
   if (sw->cb.on_connection) sw->cb.on_connection(sw, c);
@@ -70,6 +146,7 @@ static void w_close(hs_conn_t *c, int err) {
   peer_remove_conn(sw, c);
   if (!was_open) {
     sw->stats.failed++;
+    if (c->is_initiator && err != 0) retry_schedule(sw, c->remote_public_key, err);
     return; // the application never saw it
   }
   if (sw->conn_cb.on_close) sw->conn_cb.on_close(c, err);
@@ -97,6 +174,7 @@ static void on_server_connection(hs_server_t *s, hs_conn_t *c) {
     }
     hs_conn_t *old = existing->conn;
     peer_remove_conn(sw, old);
+    old->swarm = NULL; // replaced, not failed
     hs_conn_destroy(old);
   }
   if (!peer_add(sw, c->remote_public_key, c)) {
@@ -120,18 +198,27 @@ static void on_refresh_timer(hs_timer_t *tm) {
   if (t->used) topic_round(t);
 }
 
+static void connect_to(hs_swarm_t *sw, const uint8_t *pk) {
+  if (peer_find(sw, pk)) return;
+  if (sw->npeers >= sw->max_peers) return;
+  hs_conn_t *c = hs_connect(sw->hd, pk, &sw->keypair, &WRAP, NULL);
+  if (!c) return;
+  c->swarm = sw;
+  if (!peer_add(sw, pk, c)) {
+    c->swarm = NULL;
+    hs_conn_destroy(c);
+  }
+}
+
 static void connect_peer(const hs_peer_record_t *p, void *ctx) {
   hs_swarm_topic_t *t = ctx;
   hs_swarm_t *sw = t->sw;
   t->found++;
   if (!t->client) return;
   if (memcmp(p->public_key, sw->keypair.public_key, 32) == 0) return;
-  if (peer_find(sw, p->public_key)) return;
-  if (sw->npeers >= sw->max_peers) return;
-  hs_conn_t *c = hs_connect(sw->hd, p->public_key, &sw->keypair, &WRAP, NULL);
-  if (!c) return;
-  c->swarm = sw;
-  if (!peer_add(sw, p->public_key, c)) hs_conn_destroy(c);
+  hs_swarm_retry_t *r = retry_find(sw, p->public_key);
+  if (r && r->retry_at) return; // a backoff is pending
+  connect_to(sw, p->public_key);
 }
 
 static void on_lookup_reply(hs_dht_query_t *q, const hs_dht_reply_t *r, void *ctx) {
@@ -217,6 +304,7 @@ int hs_swarm_init(hs_swarm_t *sw, hs_hyperdht_t *hd, const hs_keypair_t *keypair
     sw->topics[i].sw = sw;
     hs_timer_init(hd->loop, &sw->topics[i].refresh, on_refresh_timer, &sw->topics[i]);
   }
+  hs_timer_init(hd->loop, &sw->retry_timer, on_retry_timer, sw);
   return 0;
 }
 
@@ -266,6 +354,8 @@ void hs_swarm_destroy(hs_swarm_t *sw) {
   for (int i = 0; i < HS_SWARM_MAX_TOPICS; i++) {
     if (sw->topics[i].used) hs_swarm_leave(sw, sw->topics[i].topic);
   }
+  hs_timer_stop(&sw->retry_timer);
+  memset(sw->retries, 0, sizeof(sw->retries));
   // cancel announce requests
   hs_dht_req_t *r = sw->hd->dht.requests;
   while (r) {
