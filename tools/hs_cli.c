@@ -8,6 +8,9 @@
 #include <string.h>
 
 #include "hs_hyperdht.h"
+#include "hs_swarm.h"
+
+#include <sodium.h>
 
 static hs_loop_t loop;
 static hs_hyperdht_t hd;
@@ -132,9 +135,54 @@ static void on_listening(hs_server_t *s) {
   fflush(stdout);
 }
 
+// ---- swarm: every peer says hello once per connection ----
+static hs_swarm_t swarm;
+static int hellos;
+static void hexs(const uint8_t *b, size_t n, char *out) {
+  for (size_t i = 0; i < n; i++) sprintf(out + 2 * i, "%02x", b[i]);
+}
+static void sw_conn(hs_swarm_t *sw, hs_conn_t *c) {
+  char h[65];
+  hexs(c->remote_public_key, 32, h);
+  printf("SWARM_CONNECTION %s initiator=%d peers=%d\n", h, c->is_initiator, sw->npeers);
+}
+static void sw_open(hs_conn_t *c) {
+  char line[100], h[65];
+  hexs(swarm.keypair.public_key, 32, h);
+  int n = snprintf(line, sizeof(line), "hello from %s\n", h);
+  hs_conn_write(c, (const uint8_t *) line, (size_t) n);
+}
+static void sw_data(hs_conn_t *c, const uint8_t *d, size_t n) {
+  char h[65];
+  hexs(c->remote_public_key, 32, h);
+  printf("SWARM_DATA %s %.*s", h, (int) n, (const char *) d);
+  if (n && d[n - 1] != '\n') printf("\n");
+  hellos++;
+}
+static void sw_close(hs_conn_t *c, int err) {
+  char h[65];
+  hexs(c->remote_public_key, 32, h);
+  printf("SWARM_CLOSE %s %s\n", h, hs_strerror(err));
+}
+static void sw_update(hs_swarm_t *sw, const uint8_t *topic, int peers) {
+  printf("SWARM_UPDATE found=%d peers=%d announces=%u\n", peers, sw->npeers, (unsigned) sw->stats.announces);
+}
+static hs_timer_t swarm_timer;
+static void on_swarm_timer(hs_timer_t *t) {
+  int open = 0;
+  for (int i = 0; i < swarm.npeers; i++) open += swarm.peers[i].conn->state == HS_CONN_OPEN;
+  printf("SWARM_SUMMARY open=%d peers=%d hellos=%d client_opened=%u server_opened=%u duplicates=%u failed=%u\n", open,
+         swarm.npeers, hellos, (unsigned) swarm.stats.client_opened, (unsigned) swarm.stats.server_opened,
+         (unsigned) swarm.stats.duplicates, (unsigned) swarm.stats.failed);
+  exit_code = 0;
+  hs_loop_stop(&loop);
+}
+
 int main(int argc, char **argv) {
   if (argc < 4) {
-    fprintf(stderr, "usage: hs_cli connect|listen <bootstrap> <arg> [bytes]\n");
+    fprintf(stderr, "usage: hs_cli connect <bootstrap> <pubkey> [bytes]\n"
+                    "       hs_cli listen <bootstrap> <seed>\n"
+                    "       hs_cli swarm <bootstrap> <topic> <seconds> [seed [refresh_ms]]\n");
     return 2;
   }
   setvbuf(stdout, NULL, _IOLBF, 0);
@@ -158,7 +206,14 @@ int main(int argc, char **argv) {
   hs_loop_init(&loop);
   hs_crypto_init();
   hs_keypair_t kp;
-  if (strcmp(mode, "listen") == 0) {
+  if (strcmp(mode, "swarm") == 0) {
+    // swarm <bootstrap> <topic-word> <seconds> [seed]
+    uint8_t seed[32];
+    if (argc > 5) hs_hash(seed, (const uint8_t *) argv[5], strlen(argv[5]));
+    else randombytes_buf(seed, 32);
+    hs_keypair_from_seed(&kp, seed);
+    opts.keypair = &kp;
+  } else if (strcmp(mode, "listen") == 0) {
     uint8_t seed[32];
     if (hex2bin(argv[3], seed, 32) != 0) hs_hash(seed, (const uint8_t *) argv[3], strlen(argv[3]));
     hs_keypair_from_seed(&kp, seed);
@@ -175,6 +230,25 @@ int main(int argc, char **argv) {
   if (hs_hyperdht_init(&hd, &loop, &opts) != 0) {
     fprintf(stderr, "init failed\n");
     return 1;
+  }
+  if (strcmp(mode, "swarm") == 0) {
+    uint8_t topic[32];
+    hs_hash(topic, (const uint8_t *) argv[3], strlen(argv[3]));
+    hs_swarm_callbacks_t swcb = {.on_connection = sw_conn, .on_update = sw_update};
+    hs_conn_callbacks_t ccb = {.on_open = sw_open, .on_data = sw_data, .on_close = sw_close};
+    hs_swarm_init(&swarm, &hd, &kp, &swcb, &ccb, NULL);
+    if (getenv("HS_SWARM_REFRESH")) swarm.refresh_ms = atoi(getenv("HS_SWARM_REFRESH"));
+    if (argc > 6) swarm.refresh_ms = (uint32_t) atoi(argv[6]); // swarm ... <seed> <refresh_ms>
+    char h[65];
+    hexs(kp.public_key, 32, h);
+    printf("SWARM_KEY %s\n", h);
+    hs_swarm_join(&swarm, topic, true, true);
+    hs_timer_init(&loop, &swarm_timer, on_swarm_timer, NULL);
+    hs_timer_start(&swarm_timer, (uint32_t) atoi(argv[4]) * 1000);
+    hs_loop_run(&loop, 0);
+    hs_swarm_destroy(&swarm);
+    hs_hyperdht_destroy(&hd);
+    return exit_code;
   }
   if (strcmp(mode, "listen") == 0) {
     hs_server_callbacks_t scb = {.on_connection = on_connection, .on_listening = on_listening};

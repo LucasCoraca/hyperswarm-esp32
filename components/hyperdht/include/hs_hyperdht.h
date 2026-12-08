@@ -159,6 +159,8 @@ struct hs_conn_s {
   hs_hp_pending_t hp_pending;
   hs_dht_req_t *lan_ping;
 
+  void *swarm; // owning hs_swarm_t, if any
+
   // server side handshake slot
   hs_server_t *server;
   int hp_id;
@@ -199,6 +201,8 @@ struct hs_conn_s {
 typedef struct {
   void (*on_connection)(hs_server_t *s, hs_conn_t *c); // set callbacks on c here
   void (*on_listening)(hs_server_t *s);
+  // called whenever the set of relays we are announced through changes (after each announce)
+  void (*on_announced)(hs_server_t *s);
   // return false to reject a connection from this public key
   bool (*firewall)(hs_server_t *s, const uint8_t remote_public_key[32]);
 } hs_server_callbacks_t;

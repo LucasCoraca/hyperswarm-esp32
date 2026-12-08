@@ -88,6 +88,7 @@ static void update_done(hs_server_t *s) {
     s->listening = true;
     if (s->cb.on_listening) s->cb.on_listening(s);
   }
+  if (s->cb.on_announced && !s->closed) s->cb.on_announced(s);
 }
 
 static void on_announce_reply(hs_dht_t *dht, const hs_dht_reply_t *r, int err, void *ctx) {

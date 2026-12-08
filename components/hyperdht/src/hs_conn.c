@@ -344,7 +344,10 @@ void hs__conn_on_socket(hs_conn_t *c, hs_udp_t *sock, const hs_addr_t *addr) {
 #endif
   c->ss_ready = true;
   c->state = HS_CONN_CONNECTING;
-  if (c->server) hs__server_on_conn_socket(c); // hands the connection to the user
+  if (c->server) {
+    hs__server_on_conn_socket(c); // hands the connection to the user
+    if (c->state == HS_CONN_CLOSED) return; // rejected (e.g. a duplicate)
+  }
   hs_udx_stream_write(c->stream, hdr, sizeof(hdr));
   c->last_write = hs_now_ms();
   hs_timer_start(&c->keepalive, KEEPALIVE_MS);
