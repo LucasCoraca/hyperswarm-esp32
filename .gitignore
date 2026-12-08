@@ -1,0 +1,8 @@
+build/
+build-*/
+ref/
+esp32/**/build/
+esp32/**/managed_components/
+esp32/**/sdkconfig.old
+*.bin
+node_modules/
