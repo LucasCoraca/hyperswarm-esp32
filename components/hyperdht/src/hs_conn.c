@@ -51,6 +51,7 @@ static bool on_dht_request(hs_dht_t *dht, const hs_dht_request_t *req) {
 
 static void on_dht_ready(hs_dht_t *dht) {
   hs_hyperdht_t *hd = dht->data;
+  hs__server_on_bootstrapped(hd);
   if (hd->on_ready) hd->on_ready(hd);
 }
 
@@ -147,6 +148,8 @@ static void conn_close(hs_conn_t *c, int err) {
   if (c->server && c->hp_id >= 0 && c->hp_id < HS_SERVER_MAX_SLOTS && c->server->slots[c->hp_id] == c) {
     c->server->slots[c->hp_id] = NULL;
   }
+  free(c->srv_reply);
+  c->srv_reply = NULL;
   conn_unlink(c);
   (void) was_open;
   if (c->cb.on_close) c->cb.on_close(c, err);
@@ -337,10 +340,11 @@ void hs__conn_on_socket(hs_conn_t *c, hs_udp_t *sock, const hs_addr_t *addr) {
 #ifdef HS_SS_MAX_FRAME
   c->ss.max_frame = HS_SS_MAX_FRAME;
 #else
-  c->ss.max_frame = 4 * 1024 * 1024;
+  c->ss.max_frame = 16 * 1024 * 1024 - 1;
 #endif
   c->ss_ready = true;
   c->state = HS_CONN_CONNECTING;
+  if (c->server) hs__server_on_conn_socket(c); // hands the connection to the user
   hs_udx_stream_write(c->stream, hdr, sizeof(hdr));
   c->last_write = hs_now_ms();
   hs_timer_start(&c->keepalive, KEEPALIVE_MS);

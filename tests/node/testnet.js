@@ -37,11 +37,11 @@ async function main () {
       console.log(JSON.stringify({ open: tOpen - t0 }))
       const buf = Buffer.alloc(bytes)
       for (let i = 0; i < bytes; i++) buf[i] = (i * 13 + 7) & 0xff
-      s.write(buf)
+      for (let off = 0; off < bytes; off += 65536) s.write(buf.subarray(off, Math.min(bytes, off + 65536)))
       let got = 0
       let ok = true
       s.on('data', (d) => {
-        for (let i = 0; i < d.length; i++) if (d[i] !== ((got + i) * 13 + 7) & 0xff) ok = false
+        for (let i = 0; i < d.length; i++) if (d[i] !== (((got + i) * 13 + 7) & 0xff)) ok = false
         got += d.length
         if (got >= bytes) {
           console.log(JSON.stringify({ result: ok ? 'OK' : 'FAIL', connect_ms: tOpen - t0, transfer_ms: Date.now() - tOpen }))

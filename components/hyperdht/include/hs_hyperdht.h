@@ -162,6 +162,22 @@ struct hs_conn_s {
   // server side handshake slot
   hs_server_t *server;
   int hp_id;
+  uint8_t *srv_reply; // cached noise reply (resent for duplicate handshakes)
+  size_t srv_reply_len;
+  bool reply_from_puncher;
+  bool lan_pending;
+  bool delivered; // on_connection called
+  struct {
+    bool active;
+    hs_dht_request_t req; // copy of the relayed request (value not valid)
+    hs_addr_t peer_address;
+    bool is_server_relay;
+    uint8_t token[32];
+    bool has_remote_token;
+    uint8_t remote_token[32]; // the client's token, echoed back
+    bool has_remote_address;
+    hs_addr_t remote_address;
+  } srv_hp;
 
   // transport
   hs_udx_stream_t *stream;
@@ -209,6 +225,11 @@ struct hs_server_s {
   int announcing;
   hs_timer_t refresh_timer;
   uint64_t last_announce;
+  int ping_inflight;
+  int ping_ok;
+  int ping_cycles;
+  bool updating;
+  bool waiting_bootstrap;
 };
 
 // ---- the node ----------------------------------------------------------------
@@ -275,5 +296,7 @@ bool hs__is_bogon(uint32_t host);
 bool hs__is_private(uint32_t host);
 bool hs__is_reserved(uint32_t host);
 bool hs__server_on_request(hs_hyperdht_t *hd, const hs_dht_request_t *req);
+void hs__server_on_bootstrapped(hs_hyperdht_t *hd);
+void hs__server_on_conn_socket(hs_conn_t *c);
 
 #endif
