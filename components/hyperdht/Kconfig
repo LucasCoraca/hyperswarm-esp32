@@ -1,0 +1,57 @@
+menu "HyperDHT"
+    config HS_DHT_MAX_NODES
+        int "Routing table size (nodes)"
+        default 32
+        range 8 256
+        help
+            Nodes kept in the flat routing table. Each costs 48 bytes.
+
+    config HS_BIRTHDAY_SOCKETS
+        int "Extra sockets for punching out of a randomizing NAT"
+        default 8
+        range 1 64
+        help
+            Used only when our NAT randomizes ports and the remote NAT is consistent.
+            The odds of a successful punch grow linearly with this (the reference uses 256).
+            Must fit in LWIP_MAX_SOCKETS together with the other sockets.
+
+    config HS_SS_MAX_FRAME
+        int "Largest secret-stream frame accepted (bytes)"
+        default 65600
+        help
+            A frame is authenticated as a whole, so it is buffered completely before being
+            delivered. Peers writing larger chunks than this in one write are disconnected.
+    config HS_MAX_SEND_FRAME
+        int "Largest secret-stream frame sent (bytes)"
+        default 4096
+        help
+            Writes are split into frames of at most this size. Each frame is encrypted
+            into a temporary buffer of this size.
+
+    config HS_UDX_MAX_QUEUED
+        int "Send queue high-water mark (bytes)"
+        default 8192
+        help
+            Above this, writes return 0 and on_drain fires once the queue is half empty.
+
+    config HS_UDX_MAX_QUEUED_HARD
+        int "Send queue hard limit (bytes)"
+        default 16384
+        help
+            Writes that would exceed this are rejected (-1) without queuing anything.
+            Each queued 1152-byte packet costs about 1.2 KB of heap.
+    config HS_UDX_WINDOW
+        int "UDX window (packets, power of 2)"
+        default 16
+        range 4 64
+        help
+            Maximum packets in flight and out-of-order packets buffered per connection.
+            The advertised receive window is this times 1152 bytes. Higher is faster on
+            long links but costs up to 2.3 KB of heap per packet per connection.
+
+    config HS_DEBUG_LOG
+        bool "Debug log (printf)"
+        default n
+
+    comment "Worst case heap per busy connection: max frame + queue hard limit + one write + 2 x window x 1.2 KB"
+endmenu

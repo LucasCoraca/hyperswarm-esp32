@@ -48,8 +48,8 @@ static void c_open(hs_conn_t *c) {
   char h[16];
   hs_addr_host_str(&c->stream->remote, h);
   printf("%s:%u, relayed=%d, server_fw=%u, lan=%u direct=%u open=%u consistent=%u random=%u)\n", h, c->stream->remote.port,
-         c->relayed, c->remote_payload.firewall, hd.stats.lan, hd.stats.direct, hd.stats.punches_open,
-         hd.stats.punches_consistent, hd.stats.punches_random);
+         c->relayed, (unsigned) c->remote_payload.firewall, (unsigned) hd.stats.lan, (unsigned) hd.stats.direct,
+         (unsigned) hd.stats.punches_open, (unsigned) hd.stats.punches_consistent, (unsigned) hd.stats.punches_random);
   fflush(stdout);
   pump(c);
 }
@@ -65,7 +65,7 @@ static void c_data(hs_conn_t *c, const uint8_t *d, size_t n) {
   if (echoed == to_send) {
     uint64_t now = hs_now_ms();
     printf("RESULT OK connect_ms=%llu transfer_ms=%llu bytes=%zu retransmits=%u\n", (unsigned long long) (t_open - t0),
-           (unsigned long long) (now - t_open), echoed, c->stream ? c->stream->retransmits : 0);
+           (unsigned long long) (now - t_open), echoed, c->stream ? (unsigned) c->stream->retransmits : 0u);
     fflush(stdout);
     exit_code = 0;
     hs_conn_end(c);
@@ -98,7 +98,20 @@ static void on_ready(hs_hyperdht_t *h) {
 }
 
 // ---- server ----
-static void s_data(hs_conn_t *c, const uint8_t *d, size_t n) { hs_conn_write(c, d, n); }
+static void s_data(hs_conn_t *c, const uint8_t *d, size_t n) {
+  int r = hs_conn_write(c, d, n);
+  if (getenv("HS_TRACE")) fprintf(stderr, "s_data n=%u r=%d queued=%u paused=%d\n", (unsigned) n, r, (unsigned) c->stream->queued_bytes, c->stream->paused);
+  if (r == 0) {
+    hs_conn_pause(c); // echo queue is full: stop reading until it drains
+  } else if (r < 0) {
+    printf("SERVER_ECHO_OVERFLOW n=%u queued=%u paused=%d held=%u\n", (unsigned) n, c->stream ? (unsigned) c->stream->queued_bytes : 0u, c->stream ? c->stream->paused : -1, c->stream ? (unsigned) c->stream->held_bytes : 0u); // only if the client ignores the receive window
+    hs_conn_destroy(c);
+  }
+}
+static void s_drain(hs_conn_t *c) {
+  if (getenv("HS_TRACE")) fprintf(stderr, "s_drain queued=%u\n", (unsigned) c->stream->queued_bytes);
+  hs_conn_resume(c);
+}
 static void s_end(hs_conn_t *c) { hs_conn_end(c); }
 static void s_open(hs_conn_t *c) {
   printf("SERVER_CONNECTION from ");
@@ -110,7 +123,7 @@ static void s_close(hs_conn_t *c, int err) {
   printf("SERVER_CONNECTION_CLOSED %s\n", hs_strerror(err));
   fflush(stdout);
 }
-static hs_conn_callbacks_t server_conn_cb = {.on_open = s_open, .on_data = s_data, .on_end = s_end, .on_close = s_close};
+static hs_conn_callbacks_t server_conn_cb = {.on_open = s_open, .on_data = s_data, .on_end = s_end, .on_drain = s_drain, .on_close = s_close};
 static void on_connection(hs_server_t *s, hs_conn_t *c) { c->cb = server_conn_cb; }
 static void on_listening(hs_server_t *s) {
   printf("LISTENING ");

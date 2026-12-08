@@ -8,9 +8,7 @@
 
 #include "hs_hyperdht.h"
 
-#ifndef HS_LOG
-#define HS_LOG(...) ((void) 0)
-#endif
+#include "hs_log.h"
 
 #define PREPUNCH_TIMEOUT_MS 10000
 #define RELAY_PING_MS 3000

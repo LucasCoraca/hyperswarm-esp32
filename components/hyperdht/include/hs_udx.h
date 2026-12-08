@@ -33,6 +33,13 @@
 
 #define HS_UDX_ERR_RESET   -104
 #define HS_UDX_ERR_TIMEOUT -110
+#define HS_UDX_ERR_NOMEM   -12
+
+// Hard cap on queued (unacknowledged) bytes: once the queue is over it, writes are rejected
+// whole (so memory stays below the cap plus one write).
+#ifndef HS_UDX_MAX_QUEUED_HARD
+#define HS_UDX_MAX_QUEUED_HARD (4 * HS_UDX_MAX_QUEUED)
+#endif
 
 typedef struct hs_udx_s hs_udx_t;
 typedef struct hs_udx_stream_s hs_udx_stream_t;
@@ -94,6 +101,9 @@ struct hs_udx_stream_s {
 
   // receive side
   uint32_t ack; // next expected seq
+  bool paused;  // reading paused: in-order data is held (and acked) and the window shrinks
+  struct hs_udx_held_s *held_head, *held_tail;
+  size_t held_bytes;
   uint8_t *ooo[HS_UDX_WINDOW];
   uint16_t ooo_len[HS_UDX_WINDOW];
   uint8_t ooo_type[HS_UDX_WINDOW];
@@ -131,6 +141,18 @@ hs_udx_stream_t *hs_udx_stream_new_random(hs_udx_t *udx);
 int hs_udx_stream_connect(hs_udx_stream_t *s, hs_udp_t *sock, uint32_t remote_id, const hs_addr_t *remote);
 // Queues data. Returns 1 if more can be written, 0 if the caller should wait for on_drain,
 // -1 on error.
+// Read backpressure (like pausing a TCP socket): while paused, received data is held and
+// acknowledged, and the advertised receive window shrinks by the held amount, so a
+// well-behaved sender (libudx honours the window) stops. resume() delivers the held data
+// and sends a window update.
+void hs_udx_stream_pause(hs_udx_stream_t *s);
+void hs_udx_stream_resume(hs_udx_stream_t *s);
+
+// True if a write of len bytes would be accepted now (it is all-or-nothing).
+bool hs_udx_stream_writable(const hs_udx_stream_t *s, size_t len);
+// Same as hs_udx_stream_write without the hard cap check (for callers that checked
+// hs_udx_stream_writable once for a group of writes).
+int hs_udx_stream_write_uncapped(hs_udx_stream_t *s, const uint8_t *data, size_t len);
 int hs_udx_stream_write(hs_udx_stream_t *s, const uint8_t *data, size_t len);
 int hs_udx_stream_end(hs_udx_stream_t *s);
 int hs_udx_stream_send_message(hs_udx_stream_t *s, const uint8_t *data, size_t len);

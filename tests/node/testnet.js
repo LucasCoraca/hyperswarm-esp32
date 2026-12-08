@@ -35,9 +35,10 @@ async function main () {
     s.on('open', () => {
       const tOpen = Date.now()
       console.log(JSON.stringify({ open: tOpen - t0 }))
+      const CHUNK = Number(process.env.CHUNK || 16384)
       const buf = Buffer.alloc(bytes)
       for (let i = 0; i < bytes; i++) buf[i] = (i * 13 + 7) & 0xff
-      for (let off = 0; off < bytes; off += 65536) s.write(buf.subarray(off, Math.min(bytes, off + 65536)))
+      for (let off = 0; off < bytes; off += CHUNK) s.write(buf.subarray(off, Math.min(bytes, off + CHUNK)))
       let got = 0
       let ok = true
       s.on('data', (d) => {

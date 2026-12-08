@@ -352,15 +352,14 @@ static int ss_incoming(hs_secretstream_t *ss, uint8_t *msg, uint32_t len, hs_ss_
   if (len < HS_SS_ABYTES) return -1;
   unsigned long long mlen;
   unsigned char tag;
-  // libsodium's pull does not support m overlapping c at an offset (the ciphertext starts
-  // after a tag byte), so decrypt into a separate buffer.
-  uint8_t stackbuf[512];
-  uint8_t *out = len <= sizeof(stackbuf) ? stackbuf : malloc(len);
-  if (!out) return -1;
-  int rc = crypto_secretstream_xchacha20poly1305_pull(&ss->pull, out, &mlen, &tag, msg, len, NULL, 0);
-  if (rc == 0 && mlen > 0 && ondata) ondata(ctx, out, (size_t) mlen);
-  if (out != stackbuf) free(out);
-  return rc == 0 ? 0 : -1;
+  // Decrypt in place with m == c exactly (the ciphertext starts after the 1-byte tag), which
+  // libsodium supports: the MAC is checked before anything is written, then the plaintext is
+  // a plain stream-cipher XOR. (m one byte behind c, i.e. m == msg, corrupts the output.)
+  // No second frame-sized buffer: on a microcontroller two of those may not fit.
+  uint8_t *out = msg + 1;
+  if (crypto_secretstream_xchacha20poly1305_pull(&ss->pull, out, &mlen, &tag, msg, len, NULL, 0) != 0) return -1;
+  if (mlen > 0 && ondata) ondata(ctx, out, (size_t) mlen);
+  return 0;
 }
 
 int hs_ss_feed(hs_secretstream_t *ss, const uint8_t *data, size_t len, hs_ss_data_cb ondata, void *ctx) {

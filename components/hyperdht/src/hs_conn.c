@@ -8,12 +8,14 @@
 
 #include "hs_hyperdht.h"
 
-#ifndef HS_LOG
-#define HS_LOG(...) ((void) 0)
-#endif
+#include "hs_log.h"
 
 #define KEEPALIVE_MS 5000
-#define MAX_FRAME_PLAIN 16384 // we split writes into frames of at most this size
+// We split writes into frames of at most this size (the receiver buffers a whole frame).
+#ifndef HS_MAX_SEND_FRAME
+#define HS_MAX_SEND_FRAME 16384
+#endif
+#define MAX_FRAME_PLAIN HS_MAX_SEND_FRAME
 #define MAX_PARALLEL_HANDSHAKES 2
 
 // node1-3.hyperdht.org:49737
@@ -39,6 +41,7 @@ const char *hs_strerror(int err) {
     case HS_E_PEER_BUSY: return "PEER_BUSY";
     case HS_UDX_ERR_RESET: return "ECONNRESET";
     case HS_UDX_ERR_TIMEOUT: return "ETIMEDOUT";
+    case HS_UDX_ERR_NOMEM: return "ENOMEM";
     default: return "error";
   }
 }
@@ -192,7 +195,7 @@ static void send_frame(hs_conn_t *c, const uint8_t *data, size_t len, int *res) 
     return;
   }
   size_t n = hs_ss_encrypt(&c->ss, data, len, buf);
-  int r = hs_udx_stream_write(c->stream, buf, n);
+  int r = hs_udx_stream_write_uncapped(c->stream, buf, n); // the caller checked the cap
   if (r < *res) *res = r;
   if (buf != stackbuf) free(buf);
   c->last_write = hs_now_ms();
@@ -347,8 +350,12 @@ void hs__conn_on_socket(hs_conn_t *c, hs_udp_t *sock, const hs_addr_t *addr) {
   hs_timer_start(&c->keepalive, KEEPALIVE_MS);
 }
 
+// All or nothing: returns -1 without sending anything if the connection is not open or its
+// send queue is over the hard limit (the caller may retry after on_drain).
 int hs_conn_write(hs_conn_t *c, const uint8_t *data, size_t len) {
   if (c->state != HS_CONN_OPEN || c->ended_local || !c->stream) return -1;
+  size_t frames = (len + MAX_FRAME_PLAIN - 1) / MAX_FRAME_PLAIN;
+  if (!hs_udx_stream_writable(c->stream, len + frames * (3 + HS_SS_ABYTES))) return -1;
   int res = 1;
   while (len > 0) {
     size_t n = len > MAX_FRAME_PLAIN ? MAX_FRAME_PLAIN : len;
@@ -365,6 +372,14 @@ int hs_conn_send_message(hs_conn_t *c, const uint8_t *data, size_t len) {
   uint8_t buf[HS_UDX_MAX_PAYLOAD];
   size_t n = hs_ss_box_message(&c->ss, data, len, buf);
   return hs_udx_stream_send_message(c->stream, buf, n);
+}
+
+void hs_conn_pause(hs_conn_t *c) {
+  if (c->stream) hs_udx_stream_pause(c->stream);
+}
+
+void hs_conn_resume(hs_conn_t *c) {
+  if (c->stream) hs_udx_stream_resume(c->stream);
 }
 
 void hs_conn_end(hs_conn_t *c) {
@@ -505,7 +520,7 @@ static void probe_continue(hs_conn_t *c) {
 static void after_probe_analyzed(hs_puncher_t *p) {
   hs_conn_t *c = p->data;
   if (!c || c->state != HS_CONN_HOLEPUNCHING) return;
-  HS_LOG("client: analyzed local=%u remote=%u has_token=%d retry=%d\n", p->firewall, p->remote_firewall,
+  HS_LOG("client: analyzed local=%u remote=%u has_token=%d retry=%d\n", (unsigned) p->firewall, (unsigned) p->remote_firewall,
          c->has_remote_token, c->probe_retry);
   bool unstable = (p->remote_firewall >= HS_FIREWALL_RANDOM && p->firewall >= HS_FIREWALL_RANDOM) ||
                   p->firewall == HS_FIREWALL_UNKNOWN;

@@ -6,9 +6,7 @@
 
 #include "hs_hyperdht.h"
 
-#ifndef HS_LOG
-#define HS_LOG(...) ((void) 0)
-#endif
+#include "hs_log.h"
 
 #define MIN_SAMPLES 4
 #define HOLEPUNCH_TTL 5
@@ -120,7 +118,7 @@ void hs__puncher_nat_add(hs_puncher_t *p, const hs_addr_t *addr, const hs_addr_t
     char h[16];
     hs_addr_host_str(addr, h);
     HS_LOG("puncher %p (%s): sample %s:%u sampled=%d firewall=%u\n", (void *) p, p->initiator ? "client" : "server", h,
-           addr->port, p->sampled, p->firewall);
+           addr->port, p->sampled, (unsigned) p->firewall);
   }
   if (p->firewall == HS_FIREWALL_CONSISTENT || p->firewall == HS_FIREWALL_OPEN || p->sampled >= MIN_SAMPLES) {
     resolve_analysis(p);
@@ -254,7 +252,7 @@ bool hs__puncher_punch(hs_puncher_t *p) {
   uint32_t local = coerce(p->firewall);
   uint32_t remote = coerce(p->remote_firewall);
   HS_LOG("puncher %p (%s): punch local=%u remote=%u nremote=%d\n", (void *) p, p->initiator ? "client" : "server",
-         local, remote, p->nremote);
+         (unsigned) local, (unsigned) remote, p->nremote);
   for (int i = 0; i < p->nremote; i++) {
     char h[16];
     hs_addr_host_str(&p->remote_addresses[i].addr, h);

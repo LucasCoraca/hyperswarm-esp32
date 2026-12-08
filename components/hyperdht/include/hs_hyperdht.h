@@ -272,6 +272,11 @@ hs_conn_t *hs_connect(hs_hyperdht_t *hd, const uint8_t remote_public_key[32], co
 int hs_conn_write(hs_conn_t *c, const uint8_t *data, size_t len);
 int hs_conn_send_message(hs_conn_t *c, const uint8_t *data, size_t len);
 void hs_conn_end(hs_conn_t *c);
+// Read backpressure: while paused the peer is told to stop sending (on_data may still be
+// called for the rest of the packet being processed). Typical use: pause when
+// hs_conn_write returns 0, resume in on_drain.
+void hs_conn_pause(hs_conn_t *c);
+void hs_conn_resume(hs_conn_t *c);
 void hs_conn_destroy(hs_conn_t *c);
 
 hs_server_t *hs_server_create(hs_hyperdht_t *hd, const hs_server_callbacks_t *cb, void *data);

@@ -7,3 +7,8 @@ esp32/**/sdkconfig.old
 *.bin
 node_modules/
 build-dbg/
+build-*/
+esp32/*/sdkconfig
+esp32/*/sdkconfig.old
+esp32/*/build*/
+esp32/*/managed_components/

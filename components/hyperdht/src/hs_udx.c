@@ -1,5 +1,7 @@
 #include "hs_udx.h"
 
+#include "hs_log.h"
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -25,8 +27,20 @@ static uint32_t get32(const uint8_t *b) {
   return (uint32_t) b[0] | ((uint32_t) b[1] << 8) | ((uint32_t) b[2] << 16) | ((uint32_t) b[3] << 24);
 }
 
+#define RECV_WINDOW (HS_UDX_WINDOW * HS_UDX_MAX_PAYLOAD)
+// A sender may overshoot the window by a few packets (libudx always allows one packet while
+// the window is non-zero, and its packets grow up to ~1450 bytes with MTU probing). Beyond
+// this slack it is ignoring the window and is cut off.
+#define MAX_HELD (RECV_WINDOW + 8 * 1500)
+
+typedef struct hs_udx_held_s {
+  struct hs_udx_held_s *next;
+  size_t len;
+  uint8_t data[];
+} hs_udx_held_t;
+
 static uint32_t recv_window(hs_udx_stream_t *s) {
-  return HS_UDX_WINDOW * HS_UDX_MAX_PAYLOAD;
+  return s->held_bytes >= RECV_WINDOW ? 0 : (uint32_t) (RECV_WINDOW - s->held_bytes);
 }
 
 static void write_header(hs_udx_stream_t *s, uint8_t *h, uint8_t type, uint32_t seq, uint8_t data_offset) {
@@ -292,11 +306,30 @@ static hs_udx_pkt_t *queue_pkt(hs_udx_stream_t *s, uint8_t type, const uint8_t *
   return p;
 }
 
+static void stream_close(hs_udx_stream_t *s, int err);
+
+bool hs_udx_stream_writable(const hs_udx_stream_t *s, size_t len) {
+  (void) len; // memory stays below HS_UDX_MAX_QUEUED_HARD + one write
+  return !s->dead && !s->ending && s->queued_bytes < HS_UDX_MAX_QUEUED_HARD;
+}
+
+// All or nothing: a write is either queued whole or rejected (-1) with nothing queued, so
+// framed protocols on top never see half a frame. Running out of memory halfway through is
+// unrecoverable for the byte stream: the stream is destroyed (HS_UDX_ERR_NOMEM).
 int hs_udx_stream_write(hs_udx_stream_t *s, const uint8_t *data, size_t len) {
+  if (!hs_udx_stream_writable(s, len)) return -1;
+  return hs_udx_stream_write_uncapped(s, data, len);
+}
+
+int hs_udx_stream_write_uncapped(hs_udx_stream_t *s, const uint8_t *data, size_t len) {
   if (s->dead || s->ending) return -1;
   while (len > 0) {
     size_t n = len > HS_UDX_MAX_PAYLOAD ? HS_UDX_MAX_PAYLOAD : len;
-    if (!queue_pkt(s, HS_UDX_DATA, data, n)) return -1;
+    if (!queue_pkt(s, HS_UDX_DATA, data, n)) {
+      HS_LOG("udx: out of memory queuing (queued=%u)\n", (unsigned) s->queued_bytes);
+      stream_close(s, HS_UDX_ERR_NOMEM);
+      return -1;
+    }
     data += n;
     len -= n;
   }
@@ -337,6 +370,13 @@ static void free_buffers(hs_udx_stream_t *s) {
     free(s->ooo[i]);
     s->ooo[i] = NULL;
   }
+  while (s->held_head) {
+    hs_udx_held_t *h = s->held_head;
+    s->held_head = h->next;
+    free(h);
+  }
+  s->held_tail = NULL;
+  s->held_bytes = 0;
 }
 
 static void stream_close(hs_udx_stream_t *s, int err) {
@@ -371,7 +411,63 @@ void hs_udx_stream_destroy(hs_udx_stream_t *s) {
 
 static void deliver(hs_udx_stream_t *s, uint8_t type, const uint8_t *data, size_t len) {
   s->ack++;
-  if ((type & HS_UDX_DATA) && len && s->on_data) s->on_data(s, data, len);
+  if (!(type & HS_UDX_DATA) || !len) return;
+  if (s->paused || s->held_head) {
+    if (s->held_bytes + len > MAX_HELD) {
+      HS_LOG("udx: peer ignored our window (held=%u paused=%d ack=%u)\n", (unsigned) s->held_bytes, s->paused,
+             (unsigned) s->ack);
+      stream_close(s, HS_UDX_ERR_NOMEM);
+      return;
+    }
+    hs_udx_held_t *h = malloc(sizeof(*h) + len);
+    if (!h) {
+      HS_LOG("udx: out of memory holding (held=%u)\n", (unsigned) s->held_bytes);
+      stream_close(s, HS_UDX_ERR_NOMEM);
+      return;
+    }
+    h->next = NULL;
+    h->len = len;
+    memcpy(h->data, data, len);
+    if (s->held_tail) s->held_tail->next = h;
+    else s->held_head = h;
+    s->held_tail = h;
+    s->held_bytes += len;
+    return;
+  }
+  if (s->on_data) s->on_data(s, data, len);
+}
+
+// EOF is delivered once everything before it was read (including held data)
+static void check_end(hs_udx_stream_t *s) {
+  if (s->remote_ending && !s->remote_ended && !s->held_head && seq_diff(s->ack, s->remote_end_seq) > 0) {
+    s->remote_ended = true;
+    if (s->on_end) s->on_end(s);
+  }
+}
+
+void hs_udx_stream_pause(hs_udx_stream_t *s) {
+  s->paused = true;
+}
+
+static void send_ack(hs_udx_stream_t *s);
+
+void hs_udx_stream_resume(hs_udx_stream_t *s) {
+  if (!s->paused || s->dead) return;
+  s->paused = false;
+  bool had = s->held_head != NULL;
+  while (s->held_head && !s->paused && !s->dead) {
+    hs_udx_held_t *h = s->held_head;
+    s->held_head = h->next;
+    if (!s->held_head) s->held_tail = NULL;
+    s->held_bytes -= h->len;
+    if (s->on_data) s->on_data(s, h->data, h->len);
+    free(h);
+  }
+  if (s->dead) return;
+  if (had && s->connected) send_ack(s); // window update
+  check_end(s);
+  if (s->dead) return;
+  if (s->ended && s->remote_ended) stream_close(s, 0);
 }
 
 static void delivered(hs_udx_stream_t *s, hs_udx_pkt_t *p, uint64_t now) {
@@ -533,11 +629,8 @@ bool hs_udx_on_packet(hs_udx_t *udx, hs_udp_t *sock, const hs_addr_t *from, uint
 
   if (type & (HS_UDX_DATA | HS_UDX_END)) send_ack(s);
 
-  if (s->remote_ending && !s->remote_ended && seq_diff(s->ack, s->remote_end_seq) > 0) {
-    s->remote_ended = true;
-    if (s->on_end) s->on_end(s);
-    if (s->dead) return true;
-  }
+  check_end(s);
+  if (s->dead) return true;
 
   flush(s);
 

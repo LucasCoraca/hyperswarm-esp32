@@ -9,6 +9,7 @@
 #include "esp_timer.h"
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
+#include <fcntl.h>
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -182,12 +183,7 @@ int hs_udp_bind(hs_loop_t *loop, hs_udp_t *s, uint32_t host, uint16_t port, hs_u
   s->fd = socket(AF_INET, SOCK_DGRAM, 0);
   if (s->fd < 0) return -1;
 
-#ifdef ESP_PLATFORM
-  int flags = 1;
-  ioctlsocket(s->fd, FIONBIO, &flags);
-#else
-  fcntl(s->fd, F_SETFL, fcntl(s->fd, F_GETFL) | O_NONBLOCK);
-#endif
+  fcntl(s->fd, F_SETFL, fcntl(s->fd, F_GETFL, 0) | O_NONBLOCK);
 
   struct sockaddr_in addr;
   memset(&addr, 0, sizeof(addr));
