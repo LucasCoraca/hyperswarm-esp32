@@ -43,9 +43,9 @@ static void report_task(void *arg) {
 }
 
 static void node_task(void *arg) {
-  char *argv[8] = {"hs_cli"};
+  char *argv[12] = {"hs_cli"};
   int argc = 1;
-  for (char *tok = strtok(line, " "); tok && argc < 8; tok = strtok(NULL, " ")) argv[argc++] = tok;
+  for (char *tok = strtok(line, " "); tok && argc < 12; tok = strtok(NULL, " ")) argv[argc++] = tok;
   int rc = hs_cli_main(argc, argv);
   printf("HS_DONE rc=%d heap_min=%u stack_hw=%u\n", rc, (unsigned) esp_get_minimum_free_heap_size(),
          (unsigned) uxTaskGetStackHighWaterMark(NULL));
@@ -57,6 +57,7 @@ void app_main(void) {
   ESP_ERROR_CHECK(esp_netif_init());
   ESP_ERROR_CHECK(esp_event_loop_create_default());
   ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0, 512, 0, 0, NULL, 0));
+  esp_log_level_set("opencores.emac", ESP_LOG_ERROR); // QEMU-only NIC: RX drop warnings garble test output
   printf("HS_BOOT heap=%u\n", (unsigned) esp_get_free_heap_size());
   ESP_ERROR_CHECK(example_connect());
   esp_netif_ip_info_t ip;

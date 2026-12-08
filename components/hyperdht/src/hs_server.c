@@ -18,7 +18,8 @@
 
 static hs_server_t *server_by_target(hs_hyperdht_t *hd, const uint8_t *target) {
   for (hs_server_t *s = hd->servers; s; s = s->next) {
-    if ((s->listening || s->updating) && !s->closed && memcmp(s->target, target, 32) == 0) return s;
+    // waiting_bootstrap: not announced yet (or offline), but reachable for direct (LAN) handshakes
+    if ((s->listening || s->updating || s->waiting_bootstrap) && !s->closed && memcmp(s->target, target, 32) == 0) return s;
   }
   return NULL;
 }

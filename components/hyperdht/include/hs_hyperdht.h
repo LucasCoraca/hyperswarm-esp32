@@ -136,6 +136,7 @@ struct hs_conn_s {
   hs_addr_t relay_queue[HS_CONN_MAX_RELAYS];
   int nrelay_queue;
   bool query_done;
+  bool defer_query; // direct addresses first, DHT lookup only if they all fail
   bool handshaked;
 
   // results of the handshake
@@ -272,6 +273,15 @@ extern const hs_addr_t HS_PUBLIC_BOOTSTRAP[3];
 
 hs_conn_t *hs_connect(hs_hyperdht_t *hd, const uint8_t remote_public_key[32], const hs_keypair_t *keypair,
                       const hs_conn_callbacks_t *cb, void *data);
+typedef struct {
+  // Addresses where the server's DHT socket may be reachable directly (e.g. found on the LAN).
+  // The handshake is sent there first, without a relay.
+  const hs_addr_t *direct;
+  int ndirect;
+  bool no_lookup; // never fall back to a DHT lookup (only the direct addresses are tried)
+} hs_connect_opts_t;
+hs_conn_t *hs_connect_ex(hs_hyperdht_t *hd, const uint8_t remote_public_key[32], const hs_keypair_t *keypair,
+                         const hs_conn_callbacks_t *cb, void *data, const hs_connect_opts_t *opts);
 // Returns 1 if more can be written, 0 if the caller should wait for on_drain, -1 on error.
 int hs_conn_write(hs_conn_t *c, const uint8_t *data, size_t len);
 int hs_conn_send_message(hs_conn_t *c, const uint8_t *data, size_t len);

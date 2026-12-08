@@ -590,6 +590,7 @@ bool hs_udx_on_packet(hs_udx_t *udx, hs_udp_t *sock, const hs_addr_t *from, uint
   }
   if (!s->connected) return true;
   s->packets_rx++;
+  s->last_rx = hs_now_ms();
 
   const uint8_t *sacks = buf + HS_UDX_HEADER_SIZE;
   int nsacks = 0;

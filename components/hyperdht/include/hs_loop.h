@@ -63,6 +63,10 @@ void hs_timer_stop(hs_timer_t *t);
 
 // Bind a UDP socket on host:port (host 0 = any, port 0 = ephemeral)
 int hs_udp_bind(hs_loop_t *loop, hs_udp_t *s, uint32_t host, uint16_t port, hs_udp_recv_cb cb, void *data);
+#define HS_UDP_REUSE 1     // SO_REUSEADDR (+ SO_REUSEPORT where available): share a fixed port
+#define HS_UDP_BROADCAST 2 // SO_BROADCAST: send to / receive from 255.255.255.255
+int hs_udp_bind_opts(hs_loop_t *loop, hs_udp_t *s, uint32_t host, uint16_t port, hs_udp_recv_cb cb, void *data,
+                     unsigned opts);
 int hs_udp_send(hs_udp_t *s, const hs_addr_t *to, const uint8_t *data, size_t len, int ttl);
 void hs_udp_close(hs_udp_t *s);
 // Heap allocated socket, freed automatically some time after hs_udp_close()

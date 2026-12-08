@@ -37,6 +37,10 @@ static bool peer_add(hs_swarm_t *sw, const uint8_t *pk, hs_conn_t *c) {
   return true;
 }
 
+static bool allowed(hs_swarm_t *sw, const uint8_t *pk) {
+  return !sw->cb.firewall || sw->cb.firewall(sw, pk);
+}
+
 // ---- reconnect backoff ---------------------------------------------------------------------
 
 static const uint32_t BACKOFF_MS[HS_SWARM_MAX_RETRY] = {1000, 5000, 15000};
@@ -185,6 +189,10 @@ static void on_server_connection(hs_server_t *s, hs_conn_t *c) {
   c->cb = WRAP;
 }
 
+static bool on_server_firewall(hs_server_t *s, const uint8_t *pk) {
+  return allowed(s->data, pk);
+}
+
 // ---- topics ---------------------------------------------------------------------------------
 
 static void topic_round(hs_swarm_topic_t *t);
@@ -198,10 +206,29 @@ static void on_refresh_timer(hs_timer_t *tm) {
   if (t->used) topic_round(t);
 }
 
+static hs_swarm_lan_peer_t *lan_peer_find(hs_swarm_t *sw, const uint8_t *pk) {
+  for (int i = 0; i < HS_SWARM_LAN_PEERS; i++) {
+    hs_swarm_lan_peer_t *lp = &sw->lan_peers[i];
+    if (lp->used && memcmp(lp->public_key, pk, 32) == 0) return lp;
+  }
+  return NULL;
+}
+
 static void connect_to(hs_swarm_t *sw, const uint8_t *pk) {
   if (peer_find(sw, pk)) return;
   if (sw->npeers >= sw->max_peers) return;
-  hs_conn_t *c = hs_connect(sw->hd, pk, &sw->keypair, &WRAP, NULL);
+  if (!allowed(sw, pk)) return;
+  hs_conn_t *c;
+  hs_swarm_lan_peer_t *lp = lan_peer_find(sw, pk);
+  if (lp && hs_now_ms() - lp->last_seen < HS_SWARM_LAN_TTL_MS) {
+    // seen on the LAN: handshake directly with its DHT socket, no relay or Internet needed;
+    // the DHT lookup is only the fallback
+    hs_connect_opts_t o = {.direct = &lp->addr, .ndirect = 1};
+    c = hs_connect_ex(sw->hd, pk, &sw->keypair, &WRAP, NULL, &o);
+    if (c) sw->stats.lan_connects++;
+  } else {
+    c = hs_connect(sw->hd, pk, &sw->keypair, &WRAP, NULL);
+  }
   if (!c) return;
   c->swarm = sw;
   if (!peer_add(sw, pk, c)) {
@@ -288,6 +315,140 @@ static void on_server_announced(hs_server_t *s) {
   }
 }
 
+// ---- LAN discovery ---------------------------------------------------------------------------
+//
+// Beacon (72 bytes, UDP broadcast to lan_port), one per joined topic:
+//   "HSLB" | version 1 | flags | nonce[16] | tag[16] | pk_enc[32] | dht_port (u16 LE)
+//   tag    = BLAKE2b-128(key = topic, "hs-lan-tag" || nonce)
+//   pk_enc = public_key XOR BLAKE2b-256(key = topic, "hs-lan-key" || nonce)
+// Only peers that know the topic can tell what a beacon is for or whose it is; a fresh nonce
+// per beacon makes them unlinkable. The beacon is just a hint: the Noise handshake that
+// follows authenticates the peer, exactly as over the DHT.
+
+#define LAN_MSG_LEN 72
+#define LAN_F_SERVER 1
+#define LAN_F_CLIENT 2
+#define LAN_F_ASK 4 // "answer with your beacons now" (sent when joining)
+
+static void lan_derive(const uint8_t *topic, const char *label, const uint8_t *nonce, uint8_t *out, size_t outlen) {
+  uint8_t m[10 + 16];
+  memcpy(m, label, 10);
+  memcpy(m + 10, nonce, 16);
+  crypto_generichash(out, outlen, m, sizeof(m), topic, 32);
+}
+
+static void lan_send(hs_swarm_t *sw, const hs_swarm_topic_t *t, bool ask) {
+  if (!sw->lan_open) return;
+  uint8_t m[LAN_MSG_LEN], pad[32];
+  memcpy(m, "HSLB", 4);
+  m[4] = 1;
+  m[5] = (uint8_t) ((t->server ? LAN_F_SERVER : 0) | (t->client ? LAN_F_CLIENT : 0) | (ask ? LAN_F_ASK : 0));
+  randombytes_buf(m + 6, 16);
+  lan_derive(t->topic, "hs-lan-tag", m + 6, m + 22, 16);
+  lan_derive(t->topic, "hs-lan-key", m + 6, pad, 32);
+  for (int i = 0; i < 32; i++) m[38 + i] = sw->keypair.public_key[i] ^ pad[i];
+  uint16_t port = sw->hd->dht.socket->port;
+  m[70] = (uint8_t) (port & 0xff);
+  m[71] = (uint8_t) (port >> 8);
+  hs_addr_t to = {.host = 0xffffffff, .port = sw->lan_port};
+  hs_udp_send(&sw->lan_sock, &to, m, sizeof(m), 0);
+}
+
+static hs_swarm_lan_peer_t *lan_peer_get(hs_swarm_t *sw, const uint8_t *pk) {
+  hs_swarm_lan_peer_t *lp = lan_peer_find(sw, pk);
+  if (lp) return lp;
+  hs_swarm_lan_peer_t *oldest = &sw->lan_peers[0];
+  for (int i = 0; i < HS_SWARM_LAN_PEERS; i++) {
+    hs_swarm_lan_peer_t *x = &sw->lan_peers[i];
+    if (!x->used) {
+      oldest = x;
+      break;
+    }
+    if (x->last_seen < oldest->last_seen) oldest = x;
+  }
+  memset(oldest, 0, sizeof(*oldest));
+  oldest->used = true;
+  memcpy(oldest->public_key, pk, 32);
+  oldest->first_seen = hs_now_ms();
+  return oldest;
+}
+
+static void lan_consider(hs_swarm_t *sw, int ti, hs_swarm_lan_peer_t *lp) {
+  hs_swarm_topic_t *t = &sw->topics[ti];
+  uint8_t bit = (uint8_t) (1u << ti);
+  if (!t->used || !t->client || !(lp->server_topics & bit)) return;
+  if (peer_find(sw, lp->public_key)) return;
+  hs_swarm_retry_t *r = retry_find(sw, lp->public_key);
+  if (r && r->retry_at) return; // backing off
+  // If both sides would connect, let the expected initiator (greater key) go first and
+  // only step in if nothing happened after a couple of beacon rounds.
+  bool both = t->server && (lp->client_topics & bit);
+  if (both && memcmp(sw->keypair.public_key, lp->public_key, 32) < 0 &&
+      hs_now_ms() - lp->first_seen < 2 * HS_SWARM_LAN_INTERVAL_MS + 2000) {
+    return;
+  }
+  connect_to(sw, lp->public_key);
+}
+
+static void on_lan_recv(hs_udp_t *sock, const hs_addr_t *from, uint8_t *data, size_t len) {
+  hs_swarm_t *sw = sock->data;
+  if (len != LAN_MSG_LEN || memcmp(data, "HSLB", 4) != 0 || data[4] != 1) return;
+  uint64_t now = hs_now_ms();
+  for (int ti = 0; ti < HS_SWARM_MAX_TOPICS; ti++) {
+    hs_swarm_topic_t *t = &sw->topics[ti];
+    if (!t->used) continue;
+    uint8_t tag[16], pad[32], pk[32];
+    lan_derive(t->topic, "hs-lan-tag", data + 6, tag, 16);
+    if (sodium_memcmp(tag, data + 22, 16) != 0) continue;
+    lan_derive(t->topic, "hs-lan-key", data + 6, pad, 32);
+    for (int i = 0; i < 32; i++) pk[i] = data[38 + i] ^ pad[i];
+    if (memcmp(pk, sw->keypair.public_key, 32) == 0) return; // our own broadcast
+    sw->stats.lan_beacons_rx++;
+    uint8_t flags = data[5], bit = (uint8_t) (1u << ti);
+    hs_swarm_lan_peer_t *lp = lan_peer_get(sw, pk);
+    lp->addr.host = from->host;
+    lp->addr.port = (uint16_t) (data[70] | (data[71] << 8));
+    lp->last_seen = now;
+    lp->server_topics = (uint8_t) ((flags & LAN_F_SERVER) ? (lp->server_topics | bit) : (lp->server_topics & ~bit));
+    lp->client_topics = (uint8_t) ((flags & LAN_F_CLIENT) ? (lp->client_topics | bit) : (lp->client_topics & ~bit));
+    if ((flags & LAN_F_ASK) && now - sw->lan_last_answer >= 1000) {
+      sw->lan_last_answer = now;
+      lan_send(sw, t, false);
+    }
+    lan_consider(sw, ti, lp);
+    return;
+  }
+}
+
+static void on_lan_timer(hs_timer_t *tm) {
+  hs_swarm_t *sw = tm->data;
+  uint64_t now = hs_now_ms();
+  for (int i = 0; i < HS_SWARM_LAN_PEERS; i++) {
+    hs_swarm_lan_peer_t *lp = &sw->lan_peers[i];
+    if (lp->used && now - lp->last_seen > HS_SWARM_LAN_TTL_MS) lp->used = false;
+  }
+  for (int ti = 0; ti < HS_SWARM_MAX_TOPICS; ti++) {
+    if (!sw->topics[ti].used) continue;
+    lan_send(sw, &sw->topics[ti], false);
+    for (int i = 0; i < HS_SWARM_LAN_PEERS; i++) {
+      if (sw->lan_peers[i].used) lan_consider(sw, ti, &sw->lan_peers[i]);
+    }
+  }
+  hs_timer_start(&sw->lan_timer, HS_SWARM_LAN_INTERVAL_MS + randombytes_uniform(1000));
+}
+
+static void lan_start(hs_swarm_t *sw) {
+  if (!sw->lan || sw->lan_open) return;
+  if (hs_udp_bind_opts(sw->hd->loop, &sw->lan_sock, 0, sw->lan_port, on_lan_recv, sw,
+                       HS_UDP_REUSE | HS_UDP_BROADCAST) != 0) {
+    HS_LOG("swarm: LAN discovery unavailable (port %u)\n", (unsigned) sw->lan_port);
+    sw->lan = false;
+    return;
+  }
+  sw->lan_open = true;
+  hs_timer_start(&sw->lan_timer, HS_SWARM_LAN_INTERVAL_MS);
+}
+
 // ---- API -------------------------------------------------------------------------------------
 
 int hs_swarm_init(hs_swarm_t *sw, hs_hyperdht_t *hd, const hs_keypair_t *keypair, const hs_swarm_callbacks_t *cb,
@@ -305,6 +466,9 @@ int hs_swarm_init(hs_swarm_t *sw, hs_hyperdht_t *hd, const hs_keypair_t *keypair
     hs_timer_init(hd->loop, &sw->topics[i].refresh, on_refresh_timer, &sw->topics[i]);
   }
   hs_timer_init(hd->loop, &sw->retry_timer, on_retry_timer, sw);
+  hs_timer_init(hd->loop, &sw->lan_timer, on_lan_timer, sw);
+  sw->lan = true;
+  sw->lan_port = HS_SWARM_LAN_PORT;
   return 0;
 }
 
@@ -322,10 +486,13 @@ int hs_swarm_join(hs_swarm_t *sw, const uint8_t topic[32], bool server, bool cli
   t->server = server;
   t->client = client;
   if (server && !sw->server) {
-    hs_server_callbacks_t scb = {.on_connection = on_server_connection, .on_announced = on_server_announced};
+    hs_server_callbacks_t scb = {
+      .on_connection = on_server_connection, .on_announced = on_server_announced, .firewall = on_server_firewall};
     sw->server = hs_server_create(sw->hd, &scb, sw);
     if (!sw->server || hs_server_listen(sw->server, &sw->keypair) != 0) return -1;
   }
+  lan_start(sw);
+  lan_send(sw, t, true); // announce ourselves and ask the LAN to answer right away
   schedule(t, 0);
   return 0;
 }
@@ -336,6 +503,10 @@ void hs_swarm_leave(hs_swarm_t *sw, const uint8_t topic[32]) {
     if (!t->used || memcmp(t->topic, topic, 32) != 0) continue;
     t->used = false;
     hs_timer_stop(&t->refresh);
+    for (int j = 0; j < HS_SWARM_LAN_PEERS; j++) {
+      sw->lan_peers[j].server_topics &= (uint8_t) ~(1u << i);
+      sw->lan_peers[j].client_topics &= (uint8_t) ~(1u << i);
+    }
     if (t->query) {
       hs_dht_query_destroy(t->query);
       t->query = NULL;
@@ -356,6 +527,11 @@ void hs_swarm_destroy(hs_swarm_t *sw) {
   }
   hs_timer_stop(&sw->retry_timer);
   memset(sw->retries, 0, sizeof(sw->retries));
+  hs_timer_stop(&sw->lan_timer);
+  if (sw->lan_open) {
+    hs_udp_close(&sw->lan_sock);
+    sw->lan_open = false;
+  }
   // cancel announce requests
   hs_dht_req_t *r = sw->hd->dht.requests;
   while (r) {

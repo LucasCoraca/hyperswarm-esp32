@@ -176,6 +176,11 @@ void hs_loop_run(hs_loop_t *loop, uint32_t timeout_ms) {
 }
 
 int hs_udp_bind(hs_loop_t *loop, hs_udp_t *s, uint32_t host, uint16_t port, hs_udp_recv_cb cb, void *data) {
+  return hs_udp_bind_opts(loop, s, host, port, cb, data, 0);
+}
+
+int hs_udp_bind_opts(hs_loop_t *loop, hs_udp_t *s, uint32_t host, uint16_t port, hs_udp_recv_cb cb, void *data,
+                     unsigned opts) {
   memset(s, 0, sizeof(*s));
   s->loop = loop;
   s->on_recv = cb;
@@ -184,6 +189,14 @@ int hs_udp_bind(hs_loop_t *loop, hs_udp_t *s, uint32_t host, uint16_t port, hs_u
   if (s->fd < 0) return -1;
 
   fcntl(s->fd, F_SETFL, fcntl(s->fd, F_GETFL, 0) | O_NONBLOCK);
+  int one = 1;
+  if (opts & HS_UDP_REUSE) {
+    setsockopt(s->fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_REUSEPORT
+    setsockopt(s->fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+  }
+  if (opts & HS_UDP_BROADCAST) setsockopt(s->fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
 
   struct sockaddr_in addr;
   memset(&addr, 0, sizeof(addr));

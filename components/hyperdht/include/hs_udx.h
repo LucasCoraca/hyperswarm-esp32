@@ -97,6 +97,7 @@ struct hs_udx_stream_s {
   uint32_t srtt, rttvar, rto;
   int rto_count;
   uint64_t last_loss_event;
+  uint64_t last_rx; // time of the last packet received on this stream (any type)
   uint64_t rack_time; // send time of the most recently sent delivered packet
   bool want_drain;
 

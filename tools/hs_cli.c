@@ -141,18 +141,54 @@ static int hellos;
 static void hexs(const uint8_t *b, size_t n, char *out) {
   for (size_t i = 0; i < n; i++) sprintf(out + 2 * i, "%02x", b[i]);
 }
+static uint64_t sw_t0;
+// liveness: when did each peer last send us something
+static struct {
+  uint8_t pk[32];
+  uint64_t last_rx;
+} sw_seen[HS_SWARM_MAX_PEERS * 2];
+static void sw_touch(const uint8_t *pk) {
+  int slot = -1;
+  for (int i = 0; i < (int) (sizeof(sw_seen) / sizeof(sw_seen[0])); i++) {
+    if (memcmp(sw_seen[i].pk, pk, 32) == 0) {
+      slot = i;
+      break;
+    }
+    if (slot < 0 && sw_seen[i].last_rx == 0) slot = i;
+  }
+  if (slot < 0) return;
+  memcpy(sw_seen[slot].pk, pk, 32);
+  sw_seen[slot].last_rx = hs_now_ms();
+}
+static uint64_t sw_last_rx(const uint8_t *pk) {
+  for (int i = 0; i < (int) (sizeof(sw_seen) / sizeof(sw_seen[0])); i++) {
+    if (sw_seen[i].last_rx && memcmp(sw_seen[i].pk, pk, 32) == 0) return sw_seen[i].last_rx;
+  }
+  return 0;
+}
+static void fmt_addr(const hs_addr_t *a, char *out) {
+  uint32_t h = a->host;
+  sprintf(out, "%u.%u.%u.%u:%u", (unsigned) (h & 255), (unsigned) ((h >> 8) & 255), (unsigned) ((h >> 16) & 255),
+          (unsigned) (h >> 24), (unsigned) a->port);
+}
 static void sw_conn(hs_swarm_t *sw, hs_conn_t *c) {
   char h[65];
   hexs(c->remote_public_key, 32, h);
   printf("SWARM_CONNECTION %s initiator=%d peers=%d\n", h, c->is_initiator, sw->npeers);
 }
 static void sw_open(hs_conn_t *c) {
-  char line[100], h[65];
+  char line[100], h[65], via[24] = "?";
+  hexs(c->remote_public_key, 32, h);
+  if (c->stream) fmt_addr(&c->stream->remote, via);
+  printf("SWARM_OPEN %s via=%s initiator=%d t=%u\n", h, via, c->is_initiator,
+         (unsigned) ((hs_now_ms() - sw_t0) / 1000));
   hexs(swarm.keypair.public_key, 32, h);
   int n = snprintf(line, sizeof(line), "hello from %s\n", h);
   hs_conn_write(c, (const uint8_t *) line, (size_t) n);
 }
 static void sw_data(hs_conn_t *c, const uint8_t *d, size_t n) {
+  sw_touch(c->remote_public_key);
+  if (n == 5 && memcmp(d, "tick\n", 5) == 0) return; // liveness only
   char h[65];
   hexs(c->remote_public_key, 32, h);
   printf("SWARM_DATA %s %.*s", h, (int) n, (const char *) d);
@@ -172,13 +208,45 @@ static void sw_failed(hs_swarm_t *sw, const uint8_t *pk, int err, int attempt) {
   hexs(pk, 32, h);
   printf("SWARM_FAIL %s %s attempt=%d\n", h, hs_strerror(err), attempt);
 }
+// every 5 s: send a tick on every open connection and print who we hear from
+static hs_timer_t status_timer;
+static void on_status_timer(hs_timer_t *t) {
+  char line[48 + HS_SWARM_MAX_PEERS * 16];
+  int n = 0, open = 0;
+  uint64_t now = hs_now_ms();
+  for (int i = 0; i < swarm.npeers; i++) {
+    hs_conn_t *c = swarm.peers[i].conn;
+    if (c->state != HS_CONN_OPEN) continue;
+    open++;
+    hs_conn_write(c, (const uint8_t *) "tick\n", 5);
+    uint64_t last = sw_last_rx(c->remote_public_key);
+    char h[9];
+    hexs(c->remote_public_key, 4, h);
+    n += snprintf(line + n, sizeof(line) - n, " %s:%d", h, last ? (int) ((now - last) / 1000) : -1);
+  }
+  line[n] = 0;
+  printf("SWARM_STATUS t=%u open=%d lan_rx=%u lan_connects=%u dht_nodes=%d%s\n", (unsigned) ((now - sw_t0) / 1000), open,
+         (unsigned) swarm.stats.lan_beacons_rx, (unsigned) swarm.stats.lan_connects, swarm.hd->dht.nnodes, line);
+  hs_timer_start(t, 5000);
+}
+// "allow=a+b+c": only peers whose seed names are listed may connect
+static uint8_t allow_pks[8][32];
+static int nallow = -1;
+static bool sw_firewall(hs_swarm_t *sw, const uint8_t *pk) {
+  if (nallow < 0) return true;
+  for (int i = 0; i < nallow; i++) {
+    if (memcmp(allow_pks[i], pk, 32) == 0) return true;
+  }
+  return false;
+}
 static hs_timer_t swarm_timer;
 static void on_swarm_timer(hs_timer_t *t) {
   int open = 0;
   for (int i = 0; i < swarm.npeers; i++) open += swarm.peers[i].conn->state == HS_CONN_OPEN;
-  printf("SWARM_SUMMARY open=%d peers=%d hellos=%d client_opened=%u server_opened=%u duplicates=%u failed=%u retries=%u\n", open,
+  printf("SWARM_SUMMARY open=%d peers=%d hellos=%d client_opened=%u server_opened=%u duplicates=%u failed=%u retries=%u lan_connects=%u\n", open,
          swarm.npeers, hellos, (unsigned) swarm.stats.client_opened, (unsigned) swarm.stats.server_opened,
-         (unsigned) swarm.stats.duplicates, (unsigned) swarm.stats.failed, (unsigned) swarm.stats.retries);
+         (unsigned) swarm.stats.duplicates, (unsigned) swarm.stats.failed, (unsigned) swarm.stats.retries,
+         (unsigned) swarm.stats.lan_connects);
   exit_code = 0;
   hs_loop_stop(&loop);
 }
@@ -187,7 +255,7 @@ int main(int argc, char **argv) {
   if (argc < 4) {
     fprintf(stderr, "usage: hs_cli connect <bootstrap> <pubkey> [bytes]\n"
                     "       hs_cli listen <bootstrap> <seed>\n"
-                    "       hs_cli swarm <bootstrap> <topic> <seconds> [seed [refresh_ms]]\n");
+                    "       hs_cli swarm <bootstrap> <topic> <seconds> [seed [refresh_ms [nolan,allow=a+b]]]\n");
     return 2;
   }
   setvbuf(stdout, NULL, _IOLBF, 0);
@@ -239,15 +307,39 @@ int main(int argc, char **argv) {
   if (strcmp(mode, "swarm") == 0) {
     uint8_t topic[32];
     hs_hash(topic, (const uint8_t *) argv[3], strlen(argv[3]));
-    hs_swarm_callbacks_t swcb = {.on_connection = sw_conn, .on_update = sw_update, .on_connect_failed = sw_failed};
+    hs_swarm_callbacks_t swcb = {
+      .on_connection = sw_conn, .on_update = sw_update, .on_connect_failed = sw_failed, .firewall = sw_firewall};
     hs_conn_callbacks_t ccb = {.on_open = sw_open, .on_data = sw_data, .on_close = sw_close};
     hs_swarm_init(&swarm, &hd, &kp, &swcb, &ccb, NULL);
     if (getenv("HS_SWARM_REFRESH")) swarm.refresh_ms = atoi(getenv("HS_SWARM_REFRESH"));
     if (argc > 6) swarm.refresh_ms = (uint32_t) atoi(argv[6]); // swarm ... <seed> <refresh_ms>
+    // swarm ... <seed> <refresh_ms> <options>: comma separated, "nolan", "allow=name1+name2"
+    const char *opt = argc > 7 ? argv[7] : getenv("HS_SWARM_OPTS");
+    if (opt) {
+      if (strstr(opt, "nolan")) swarm.lan = false;
+      const char *a = strstr(opt, "allow=");
+      if (a) {
+        nallow = 0;
+        a += 6;
+        while (*a && *a != ',' && nallow < 8) {
+          size_t len = strcspn(a, "+,");
+          uint8_t seed[32];
+          hs_keypair_t akp;
+          hs_hash(seed, (const uint8_t *) a, len);
+          hs_keypair_from_seed(&akp, seed);
+          memcpy(allow_pks[nallow++], akp.public_key, 32);
+          a += len;
+          if (*a == '+') a++;
+        }
+      }
+    }
     char h[65];
     hexs(kp.public_key, 32, h);
     printf("SWARM_KEY %s\n", h);
+    sw_t0 = hs_now_ms();
     hs_swarm_join(&swarm, topic, true, true);
+    hs_timer_init(&loop, &status_timer, on_status_timer, NULL);
+    hs_timer_start(&status_timer, 5000);
     hs_timer_init(&loop, &swarm_timer, on_swarm_timer, NULL);
     hs_timer_start(&swarm_timer, (uint32_t) atoi(argv[4]) * 1000);
     hs_loop_run(&loop, 0);

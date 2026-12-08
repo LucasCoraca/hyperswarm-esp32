@@ -17,8 +17,11 @@ What it does:
   sends when it probes the MTU. On top of it,
   secret-stream (XChaCha20-Poly1305 secretstream framing).
 - **Hyperswarm topics** (`hs_swarm`): join a topic as server and/or client, periodic
-  `LOOKUP` and `ANNOUNCE`, one connection per peer with Hyperswarm's duplicate rule, and
-  reconnect with backoff.
+  `LOOKUP` and `ANNOUNCE`, one connection per peer with Hyperswarm's duplicate rule,
+  reconnect with backoff, and an optional allowlist of public keys.
+- **LAN discovery and offline operation**: peers on the same local network find each other by
+  an encrypted broadcast beacon and connect directly, with or without Internet access. A
+  small Node adapter ([js/hs-lan.js](js/hs-lan.js)) gives Hyperswarm the same behaviour.
 
 The protocol notes this was built from are in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
@@ -31,7 +34,8 @@ components/hyperdht/      ESP-IDF component (also built on Linux by the top-leve
   Kconfig                   memory knobs (DHT table size, birthday sockets, frame and window sizes)
 tools/hs_cli.c            test CLI: connect / listen / swarm (same code runs on the ESP32)
 esp32/hs-node/            ESP-IDF firmware that runs hs_cli commands received over UART
-esp32/*.sh                QEMU runners: one node, N pairs behind NATs, mixed mesh
+js/hs-lan.js              LAN discovery for Node Hyperswarm peers (same beacons as hs_swarm)
+esp32/*.sh                QEMU runners: one node, N pairs behind NATs, mixed mesh, home network
 tests/                    unit + interop tests against Node, NAT testbed (netns + iptables)
 ```
 
@@ -65,6 +69,14 @@ On the Node side, the matching peer is `swarm.join(crypto.hash(Buffer.from('my-t
 (BLAKE2b-256, the same `hs_hash`). For a plain HyperDHT connection by public key, use
 `hs_connect()` / `hs_server_listen()` from `hs_hyperdht.h`.
 
+To accept only known devices, set `firewall` in `hs_swarm_callbacks_t`. It is asked about every
+incoming and outgoing peer, and returning false refuses it:
+
+```c
+static bool allow(hs_swarm_t *sw, const uint8_t pk[32]) { return is_paired(pk); }
+hs_swarm_callbacks_t cb = {.firewall = allow};
+```
+
 Flow control: `hs_conn_write` returns 1 (keep writing), 0 (wait for `on_drain`) or -1 (error).
 `hs_conn_pause` / `hs_conn_resume` close and reopen the receive window.
 
@@ -75,6 +87,43 @@ Flow control: `hs_conn_write` returns 1 (keep writing), 0 (wait for `on_drain`) 
   in the 8-peer mesh tests, and 35 KB when echoing 64 KB frames.
 - Sockets: birthday holepunching against random NATs needs many UDP sockets. lwIP caps
   `LWIP_MAX_SOCKETS` at about 58, so the firmware uses 44 birthday sockets. Linux uses 256.
+
+## Local network and offline operation
+
+A swarm normally finds peers through the DHT, which needs the Internet. So that devices in the
+same home keep working when the Internet is down, every joined topic is also announced on the
+local network:
+
+- **Beacon**: every 5 s, and right away when joining, each peer broadcasts a 72-byte UDP
+  packet to port 49738. It holds its public key and DHT port, encrypted with a key derived from
+  the topic and a fresh random nonce. A device that doesn't know the topic can't tell what the
+  beacon is for or whose it is, or link two beacons from the same peer except by IP address.
+- **Direct handshake**: a peer that recognises a beacon sends HyperDHT's normal handshake
+  straight to the other node, with no relay. That is the same message a relay would forward, and
+  HyperDHT servers (this port and Node's) answer it directly. Then both sides talk over the LAN.
+  The Noise handshake authenticates the peer, so the beacon is only a hint and the local path is
+  as secure as the Internet path.
+- **Dedupe**: if both sides would connect, the one with the greater public key goes first,
+  so normally there is no duplicate. A peer found both ways still gets one connection: an
+  address seen on the LAN is always tried first, and the DHT lookup is only the fallback.
+- **Dead-peer detection**: a connection that receives nothing at all for 20 s is closed. That
+  means four missed keepalives; acks and window probes count as traffic, so paused connections
+  stay up. Without it, a peer that vanished took about two minutes to notice.
+
+On Node, use the adapter next to Hyperswarm:
+
+```js
+const LanDiscovery = require('./js/hs-lan.js')
+const lan = new LanDiscovery(swarm)
+swarm.join(topic, { server: true, client: true })
+lan.join(topic, { server: true, client: true })
+```
+
+It connects through `dht.connect(publicKey, { relayAddresses: [lanAddress] })`, which HyperDHT
+sends straight to that node. It uses Hyperswarm 4.x internals (`_upsertPeer`, `_connect`).
+
+In C, `hs_connect_ex()` takes the same kind of direct addresses for a plain HyperDHT connection.
+Set `sw.lan = false` before the first join to turn LAN discovery off.
 
 ## Building and testing on Linux
 
@@ -93,6 +142,7 @@ The interop tests need Node and the reference modules in `ref/node_modules`
 | `tests/nat/matrix.sh` (root, netns) | every NAT-type pair (open / consistent / random) for C↔C, C↔Node, Node↔C, Node↔Node |
 | `esp32/scale.sh <pairs>` | emulated ESP32 server/client pairs, each behind its own NAT |
 | `esp32/mesh.sh <n> <secs>` | n emulated ESP32s plus C and Node peers on one topic |
+| `esp32/home.sh` | a home network (3 ESP32s, a C host, a Node host behind one router) plus two remote peers; the home's uplink is cut, then restored |
 
 The ESP32 runs use `qemu-system-xtensa` (Espressif's fork) with the `open_eth` NIC on a TAP
 inside a NAT network namespace. Each instance uses about 180 MB RAM.
@@ -106,9 +156,20 @@ inside a NAT network namespace. Each instance uses about 180 MB RAM.
   (24 instances), 10/12. Every consistent-NAT pair passed; random-NAT pairs passed 4 times
   out of 6, the expected birthday-punch odds with 44 sockets.
 - **Mixed mesh** (`mesh.sh 4 200`): 4 ESP32s, 2 C peers and 2 Node Hyperswarm peers, each behind
-  its own NAT, 3 of the 8 behind random NATs. Every peer reached every peer it can reach:
-  50/50 greetings. Random-NAT peers take a few minutes to fill in, because HyperDHT allows one
-  random punch per node every 20 s. The swarm retries "try later" answers on that time scale.
+  its own NAT, 3 of the 8 behind random NATs. Three runs reached 50, 36 and 46 of the 50
+  possible greetings. Every miss involved a random-NAT peer. HyperDHT allows one random punch
+  per node every 20 s, so with three random-NAT peers, 200 s isn't always enough to get
+  through every pair. The swarm keeps retrying "try later" answers on that time scale.
+- **Home network** (`home.sh`): a LAN of 3 ESP32s, a C host and a Node host behind one router,
+  with a C peer and a Node peer outside, standing in for a phone. Three snapshots: everyone
+  online, home uplink cut, uplink restored. All 94 expected connections were live.
+  - Every home-to-home connection was opened over the LAN, including while the Internet was up.
+  - During the outage, home devices stayed connected to each other. An ESP32 that booted with no
+    Internet had joined every home peer within 10 s; a host restarted offline had them within 5 s.
+  - About 22 s after the cut, the remote peers saw their home connections close.
+  - After the uplink returned, the remote Node peer had every home device back within 5 s. The
+    remote C peer had 4 of 5 within 5 s and the last after 30 s, because one connection attempt
+    had to time out first.
 
 ## Limitations and next steps
 
@@ -116,6 +177,8 @@ inside a NAT network namespace. Each instance uses about 180 MB RAM.
   local Node testnet. The code paths are the same, but Wi-Fi latency and real NATs are
   untested.
 - IPv4 only, as HyperDHT is today.
+- LAN discovery uses IPv4 broadcast to 255.255.255.255, so it covers one subnet. Networks that
+  isolate Wi-Fi clients from each other (common on guest networks) block it.
 - The client does not use the relay addresses from lookup records to skip `FIND_PEER`.
   Leaving a topic does not unannounce: records expire on their own.
 - UDX covers what HyperDHT connections use: one stream per connection, SACK, a receive window and

@@ -11,6 +11,12 @@
 #include "hs_log.h"
 
 #define KEEPALIVE_MS 5000
+// Both ends send a keepalive after 5 s without writes (this port and Node's HyperDHT), so a
+// connection that has received nothing at all (data, acks or window probes) for this long is
+// dead: the peer went away or the network path is gone.
+#ifndef HS_CONN_IDLE_TIMEOUT_MS
+#define HS_CONN_IDLE_TIMEOUT_MS 20000
+#endif
 // We split writes into frames of at most this size (the receiver buffers a whole frame).
 #ifndef HS_MAX_SEND_FRAME
 #define HS_MAX_SEND_FRAME 16384
@@ -204,6 +210,10 @@ static void send_frame(hs_conn_t *c, const uint8_t *data, size_t len, int *res) 
 static void on_keepalive(hs_timer_t *t) {
   hs_conn_t *c = t->data;
   if (c->state != HS_CONN_OPEN && c->state != HS_CONN_CONNECTING) return;
+  if (HS_CONN_IDLE_TIMEOUT_MS && c->stream && hs_now_ms() - c->stream->last_rx > HS_CONN_IDLE_TIMEOUT_MS) {
+    conn_close(c, HS_UDX_ERR_TIMEOUT);
+    return;
+  }
   if (!c->ended_local && c->stream && hs_now_ms() - c->last_write >= KEEPALIVE_MS) {
     int r = 1;
     send_frame(c, NULL, 0, &r);
@@ -350,6 +360,7 @@ void hs__conn_on_socket(hs_conn_t *c, hs_udp_t *sock, const hs_addr_t *addr) {
   }
   hs_udx_stream_write(c->stream, hdr, sizeof(hdr));
   c->last_write = hs_now_ms();
+  c->stream->last_rx = c->last_write; // idle clock starts now
   hs_timer_start(&c->keepalive, KEEPALIVE_MS);
 }
 
@@ -642,7 +653,22 @@ static bool try_lan(hs_conn_t *c) {
 
 static void connect_through(hs_conn_t *c, const hs_addr_t *relay);
 
+static void on_find_peer_reply(hs_dht_query_t *q, const hs_dht_reply_t *r, void *ctx);
+static void on_find_peer_done(hs_dht_query_t *q, int err, void *ctx);
+
+static void start_lookup(hs_conn_t *c) {
+  c->defer_query = false;
+  c->query = hs_dht_query(&c->hd->dht, c->target, false, HS_CMD_FIND_PEER, NULL, 0, on_find_peer_reply,
+                          on_find_peer_done, c);
+  if (!c->query) c->query_done = true;
+}
+
 static void next_relay(hs_conn_t *c) {
+  if (!c->handshaked && c->defer_query && c->handshakes_inflight == 0 && c->nrelay_queue == 0 &&
+      c->state != HS_CONN_CLOSED) {
+    start_lookup(c); // the direct addresses did not answer
+    if (c->query) return;
+  }
   while (c->nrelay_queue > 0 && c->handshakes_inflight < MAX_PARALLEL_HANDSHAKES && !c->handshaked) {
     hs_addr_t a = c->relay_queue[0];
     memmove(&c->relay_queue[0], &c->relay_queue[1], (c->nrelay_queue - 1) * sizeof(hs_addr_t));
@@ -778,8 +804,17 @@ static void on_find_peer_done(hs_dht_query_t *q, int err, void *ctx) {
   next_relay(c);
 }
 
+static void start_direct(hs_conn_t *c) {
+  next_relay(c);
+}
+
 hs_conn_t *hs_connect(hs_hyperdht_t *hd, const uint8_t remote_public_key[32], const hs_keypair_t *keypair,
                       const hs_conn_callbacks_t *cb, void *data) {
+  return hs_connect_ex(hd, remote_public_key, keypair, cb, data, NULL);
+}
+
+hs_conn_t *hs_connect_ex(hs_hyperdht_t *hd, const uint8_t remote_public_key[32], const hs_keypair_t *keypair,
+                         const hs_conn_callbacks_t *cb, void *data, const hs_connect_opts_t *opts) {
   hs_conn_t *c = hs__conn_alloc(hd, true);
   if (!c) return NULL;
   if (cb) c->cb = *cb;
@@ -813,7 +848,15 @@ hs_conn_t *hs_connect(hs_hyperdht_t *hd, const uint8_t remote_public_key[32], co
   }
   c->noise_msg1_len = (size_t) m;
 
-  c->query = hs_dht_query(&hd->dht, c->target, false, HS_CMD_FIND_PEER, NULL, 0, on_find_peer_reply,
-                          on_find_peer_done, c);
+  if (opts && opts->ndirect > 0) {
+    for (int i = 0; i < opts->ndirect && c->nrelay_queue < HS_CONN_MAX_RELAYS; i++) {
+      c->relay_queue[c->nrelay_queue++] = opts->direct[i];
+    }
+    if (opts->no_lookup) c->query_done = true;
+    else c->defer_query = true;
+    conn_sleep(c, 0, start_direct); // async, so no callback runs before we return
+    return c;
+  }
+  start_lookup(c);
   return c;
 }
