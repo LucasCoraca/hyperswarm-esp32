@@ -122,15 +122,29 @@ static void send_pkt(hs_udx_stream_t *s, hs_udx_pkt_t *p) {
   if (!s->rto_timer.active) hs_timer_start(&s->rto_timer, s->rto);
 }
 
+// Packets the peer's receive window allows in flight (like libudx: at least one while the
+// window is open at all).
+static uint32_t rwnd_packets(hs_udx_stream_t *s) {
+  if (s->send_rwnd == 0) return 0;
+  uint32_t n = s->send_rwnd / HS_UDX_MAX_PAYLOAD;
+  return n ? n : 1;
+}
+
 static void flush(hs_udx_stream_t *s) {
   if (!s->connected || s->dead) return;
-  // retransmissions first
+  // retransmissions first (they ignore the receive window: the peer may have shrunk it
+  // while they were in flight)
   for (hs_udx_pkt_t *p = s->out_head; p && s->inflight < s->cwnd; p = p->next) {
     if (p->lost && !p->sacked) send_pkt(s, p);
   }
+  uint32_t window = s->cwnd < rwnd_packets(s) ? s->cwnd : rwnd_packets(s);
   for (hs_udx_pkt_t *p = s->out_head; p; p = p->next) {
     if (p->sent || p->sacked) continue;
-    if (s->inflight >= s->cwnd) break;
+    if (s->inflight >= window) {
+      // zero window: probe with heartbeats until the peer opens it (see on_rto)
+      if (s->send_rwnd == 0 && s->inflight == 0 && !s->rto_timer.active) hs_timer_start(&s->rto_timer, s->rto);
+      break;
+    }
     if (seq_diff(p->seq, s->remote_acked) >= HS_UDX_WINDOW * 4) break;
     send_pkt(s, p);
   }
@@ -212,7 +226,18 @@ static void on_rto(hs_timer_t *t) {
       break;
     }
   }
-  if (!outstanding) return;
+  if (!outstanding) {
+    // zero window probe: the ack to a heartbeat carries the current window
+    bool unsent = false;
+    for (hs_udx_pkt_t *p = s->out_head; p; p = p->next) {
+      if (!p->sent) unsent = true;
+    }
+    if (unsent && s->send_rwnd == 0 && s->connected) {
+      send_heartbeat(s);
+      hs_timer_start(&s->rto_timer, s->rto * 2 > RTO_MAX ? RTO_MAX : s->rto * 2);
+    }
+    return;
+  }
   if (++s->rto_count > MAX_RTO_TIMEOUTS) {
     stream_close(s, HS_UDX_ERR_TIMEOUT);
     return;
@@ -481,11 +506,16 @@ static void delivered(hs_udx_stream_t *s, hs_udx_pkt_t *p, uint64_t now) {
   if (s->cwnd > HS_UDX_WINDOW) s->cwnd = HS_UDX_WINDOW;
 }
 
-static void process_acks(hs_udx_stream_t *s, uint32_t ack, uint32_t rwnd, const uint8_t *sacks, int nsacks) {
+static void process_acks(hs_udx_stream_t *s, uint32_t seq, uint32_t ack, uint32_t rwnd, const uint8_t *sacks,
+                         int nsacks) {
   // ack beyond what we've sent is bogus
   if (seq_diff(ack, s->seq) > 0) return;
   if (seq_diff(ack, s->remote_acked) < 0) return;
-  s->send_rwnd = rwnd;
+  // a reordered or retransmitted older packet carries an outdated window
+  if (seq_diff(seq, s->rwnd_seq) >= 0) {
+    s->send_rwnd = rwnd;
+    s->rwnd_seq = seq;
+  }
 
   uint64_t now = hs_now_ms();
   bool progress = false;
@@ -624,7 +654,7 @@ bool hs_udx_on_packet(hs_udx_t *udx, hs_udp_t *sock, const hs_addr_t *from, uint
     if (s->dead) return true;
   }
 
-  process_acks(s, ack, rwnd, sacks, nsacks);
+  process_acks(s, seq, ack, rwnd, sacks, nsacks);
   if (s->dead) return true;
 
   if (type & (HS_UDX_DATA | HS_UDX_END)) send_ack(s);

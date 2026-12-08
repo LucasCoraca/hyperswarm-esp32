@@ -68,7 +68,7 @@ int hs_hyperdht_init(hs_hyperdht_t *hd, hs_loop_t *loop, const hs_hyperdht_opts_
   hd->data = data;
   if (hs_crypto_init() != 0) return -1;
   hd->loop = loop;
-  hd->connect_timeout_ms = opts->connect_timeout_ms ? opts->connect_timeout_ms : 30000;
+  hd->connect_timeout_ms = opts->connect_timeout_ms ? opts->connect_timeout_ms : 40000; // random probing alone takes 35 s
   hd->lan = true;
   hd->local_ip = hs_local_ipv4();
   if (opts->keypair) hd->default_keypair = *opts->keypair;

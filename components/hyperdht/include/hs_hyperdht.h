@@ -239,7 +239,7 @@ typedef struct {
   int nbootstrap;
   uint16_t port;
   const hs_keypair_t *keypair; // default keypair, NULL = random
-  uint32_t connect_timeout_ms; // default 30000
+  uint32_t connect_timeout_ms; // default 40000
   bool lan;                    // try LAN shortcut (default true)
 } hs_hyperdht_opts_t;
 

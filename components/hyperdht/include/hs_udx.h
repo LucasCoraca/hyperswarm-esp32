@@ -92,7 +92,8 @@ struct hs_udx_stream_s {
   uint32_t inflight;     // packets sent and not acked/sacked
   size_t queued_bytes;   // payload bytes not yet acked
   uint32_t cwnd, ssthresh;
-  uint32_t send_rwnd;
+  uint32_t send_rwnd;     // peer's advertised receive window (bytes beyond its ack)
+  uint32_t rwnd_seq;      // seq of the packet that carried it (older packets don't update it)
   uint32_t srtt, rttvar, rto;
   int rto_count;
   uint64_t last_loss_event;
