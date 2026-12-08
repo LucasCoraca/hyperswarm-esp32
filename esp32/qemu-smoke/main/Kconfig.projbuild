@@ -1,0 +1,13 @@
+menu "QEMU smoke test"
+    config SMOKE_TARGET_HOST
+        string "UDP echo server IPv4 address (empty = use DHCP gateway)"
+        default "10.0.2.2"
+        help
+            10.0.2.2 is the host as seen from QEMU user-mode (slirp) networking.
+    config SMOKE_TARGET_PORT
+        int "UDP echo server port"
+        default 3333
+    config SMOKE_ROUNDS
+        int "Number of UDP request/reply rounds"
+        default 3
+endmenu

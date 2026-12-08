@@ -1,0 +1,178 @@
+// hs_cli: command line client/server for testing the C HyperDHT port.
+//   hs_cli connect <bootstrap ip:port|public> <server-pubkey-hex> [bytes]
+//   hs_cli listen  <bootstrap ip:port|public> <seed-hex-or-word>
+// connect: opens a connection, sends `bytes` of pattern data (default: a hello line), expects
+// the server to echo it, verifies, prints a RESULT line and exits.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "hs_hyperdht.h"
+
+static hs_loop_t loop;
+static hs_hyperdht_t hd;
+static size_t to_send, sent, echoed;
+static int exit_code = 1;
+static uint64_t t0, t_open;
+static const char *mode;
+
+static uint8_t pat(size_t i) { return (uint8_t) ((i * 13 + 7) & 0xff); }
+
+static int hex2bin(const char *h, uint8_t *out, size_t n) {
+  if (strlen(h) != n * 2) return -1;
+  for (size_t i = 0; i < n; i++) {
+    unsigned v;
+    if (sscanf(h + 2 * i, "%2x", &v) != 1) return -1;
+    out[i] = (uint8_t) v;
+  }
+  return 0;
+}
+
+static void print_hex(const uint8_t *b, size_t n) {
+  for (size_t i = 0; i < n; i++) printf("%02x", b[i]);
+}
+
+static void pump(hs_conn_t *c) {
+  uint8_t buf[8192];
+  while (sent < to_send) {
+    size_t n = to_send - sent > sizeof(buf) ? sizeof(buf) : to_send - sent;
+    for (size_t i = 0; i < n; i++) buf[i] = pat(sent + i);
+    sent += n;
+    if (hs_conn_write(c, buf, n) <= 0) return;
+  }
+}
+
+static void c_open(hs_conn_t *c) {
+  t_open = hs_now_ms();
+  printf("OPEN after %llums (remote ", (unsigned long long) (t_open - t0));
+  char h[16];
+  hs_addr_host_str(&c->stream->remote, h);
+  printf("%s:%u, relayed=%d, server_fw=%u, lan=%u direct=%u open=%u consistent=%u random=%u)\n", h, c->stream->remote.port,
+         c->relayed, c->remote_payload.firewall, hd.stats.lan, hd.stats.direct, hd.stats.punches_open,
+         hd.stats.punches_consistent, hd.stats.punches_random);
+  fflush(stdout);
+  pump(c);
+}
+
+static void c_data(hs_conn_t *c, const uint8_t *d, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    if (d[i] != pat(echoed + i)) {
+      printf("RESULT FAIL echo mismatch at %zu\n", echoed + i);
+      exit(1);
+    }
+  }
+  echoed += n;
+  if (echoed == to_send) {
+    uint64_t now = hs_now_ms();
+    printf("RESULT OK connect_ms=%llu transfer_ms=%llu bytes=%zu retransmits=%u\n", (unsigned long long) (t_open - t0),
+           (unsigned long long) (now - t_open), echoed, c->stream ? c->stream->retransmits : 0);
+    fflush(stdout);
+    exit_code = 0;
+    hs_conn_end(c);
+    hs_loop_stop(&loop);
+  }
+}
+
+static void c_drain(hs_conn_t *c) { pump(c); }
+
+static void c_close(hs_conn_t *c, int err) {
+  if (exit_code != 0) {
+    printf("RESULT FAIL %s after %llums\n", hs_strerror(err), (unsigned long long) (hs_now_ms() - t0));
+    fflush(stdout);
+  }
+  hs_loop_stop(&loop);
+}
+
+static hs_conn_callbacks_t client_cb = {
+  .on_open = c_open, .on_data = c_data, .on_drain = c_drain, .on_close = c_close};
+
+static uint8_t remote_pk[32];
+
+static void on_ready(hs_hyperdht_t *h) {
+  printf("BOOTSTRAPPED nodes=%d after %llums\n", h->dht.nnodes, (unsigned long long) (hs_now_ms() - t0));
+  fflush(stdout);
+  if (strcmp(mode, "connect") == 0) {
+    t0 = hs_now_ms();
+    hs_connect(&hd, remote_pk, NULL, &client_cb, NULL);
+  }
+}
+
+// ---- server ----
+static void s_data(hs_conn_t *c, const uint8_t *d, size_t n) { hs_conn_write(c, d, n); }
+static void s_end(hs_conn_t *c) { hs_conn_end(c); }
+static void s_open(hs_conn_t *c) {
+  printf("SERVER_CONNECTION from ");
+  print_hex(c->remote_public_key, 32);
+  printf("\n");
+  fflush(stdout);
+}
+static void s_close(hs_conn_t *c, int err) {
+  printf("SERVER_CONNECTION_CLOSED %s\n", hs_strerror(err));
+  fflush(stdout);
+}
+static hs_conn_callbacks_t server_conn_cb = {.on_open = s_open, .on_data = s_data, .on_end = s_end, .on_close = s_close};
+static void on_connection(hs_server_t *s, hs_conn_t *c) { c->cb = server_conn_cb; }
+static void on_listening(hs_server_t *s) {
+  printf("LISTENING ");
+  print_hex(s->keypair.public_key, 32);
+  printf("\n");
+  fflush(stdout);
+}
+
+int main(int argc, char **argv) {
+  if (argc < 4) {
+    fprintf(stderr, "usage: hs_cli connect|listen <bootstrap> <arg> [bytes]\n");
+    return 2;
+  }
+  setvbuf(stdout, NULL, _IOLBF, 0);
+  mode = argv[1];
+  hs_addr_t bs[4];
+  int nbs = 0;
+  hs_hyperdht_opts_t opts = {0};
+  if (strcmp(argv[2], "public") != 0) {
+    char *list = strdup(argv[2]);
+    for (char *tok = strtok(list, ","); tok && nbs < 4; tok = strtok(NULL, ",")) {
+      if (!hs_addr_parse(tok, &bs[nbs])) {
+        fprintf(stderr, "bad bootstrap %s\n", tok);
+        return 2;
+      }
+      nbs++;
+    }
+    opts.bootstrap = bs;
+    opts.nbootstrap = nbs;
+  }
+  if (getenv("HS_TIMEOUT")) opts.connect_timeout_ms = atoi(getenv("HS_TIMEOUT"));
+  hs_loop_init(&loop);
+  hs_crypto_init();
+  hs_keypair_t kp;
+  if (strcmp(mode, "listen") == 0) {
+    uint8_t seed[32];
+    if (hex2bin(argv[3], seed, 32) != 0) hs_hash(seed, (const uint8_t *) argv[3], strlen(argv[3]));
+    hs_keypair_from_seed(&kp, seed);
+    opts.keypair = &kp;
+  } else {
+    if (hex2bin(argv[3], remote_pk, 32) != 0) {
+      fprintf(stderr, "bad public key\n");
+      return 2;
+    }
+    to_send = argc > 4 ? strtoul(argv[4], 0, 10) : 64;
+  }
+  hd.on_ready = on_ready;
+  t0 = hs_now_ms();
+  if (hs_hyperdht_init(&hd, &loop, &opts) != 0) {
+    fprintf(stderr, "init failed\n");
+    return 1;
+  }
+  if (strcmp(mode, "listen") == 0) {
+    hs_server_callbacks_t scb = {.on_connection = on_connection, .on_listening = on_listening};
+    hs_server_t *s = hs_server_create(&hd, &scb, NULL);
+    hs_server_listen(s, &kp);
+    hs_loop_run(&loop, 0);
+    return 0;
+  }
+  uint32_t limit = getenv("HS_RUN_MS") ? atoi(getenv("HS_RUN_MS")) : 60000;
+  hs_loop_run(&loop, limit);
+  if (exit_code != 0 && echoed < to_send) printf("RESULT FAIL timeout echoed=%zu/%zu\n", echoed, to_send);
+  hs_hyperdht_destroy(&hd);
+  return exit_code;
+}

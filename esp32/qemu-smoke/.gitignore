@@ -1,0 +1,4 @@
+build/
+build-netns/
+sdkconfig
+sdkconfig.old
