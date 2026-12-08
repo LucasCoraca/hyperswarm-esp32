@@ -318,10 +318,7 @@ void hs__conn_on_socket(hs_conn_t *c, hs_udp_t *sock, const hs_addr_t *addr) {
     c->puncher = NULL;
     p->on_abort = NULL;
     p->on_connect = NULL;
-    if (p->socket == sock) {
-      p->connected = true; // keeps the socket open on destroy
-      sock->data2 = NULL;
-    }
+    hs__puncher_adopt_socket(p, sock);
     hs__puncher_destroy(p);
   }
   if (c->query) {
@@ -508,6 +505,8 @@ static void probe_continue(hs_conn_t *c) {
 static void after_probe_analyzed(hs_puncher_t *p) {
   hs_conn_t *c = p->data;
   if (!c || c->state != HS_CONN_HOLEPUNCHING) return;
+  HS_LOG("client: analyzed local=%u remote=%u has_token=%d retry=%d\n", p->firewall, p->remote_firewall,
+         c->has_remote_token, c->probe_retry);
   bool unstable = (p->remote_firewall >= HS_FIREWALL_RANDOM && p->firewall >= HS_FIREWALL_RANDOM) ||
                   p->firewall == HS_FIREWALL_UNKNOWN;
   if ((unstable || p->remote_firewall == HS_FIREWALL_UNKNOWN || !c->has_remote_token) && c->probe_retry) {

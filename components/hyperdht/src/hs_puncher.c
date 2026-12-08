@@ -6,10 +6,22 @@
 
 #include "hs_hyperdht.h"
 
+#ifndef HS_LOG
+#define HS_LOG(...) ((void) 0)
+#endif
+
 #define MIN_SAMPLES 4
 #define HOLEPUNCH_TTL 5
+// Sockets opened by the randomized-NAT side of a punch. The odds of the other side's random
+// probes hitting one of them scale linearly with this (the reference uses 256).
 #ifndef HS_BIRTHDAY_SOCKETS
-#define HS_BIRTHDAY_SOCKETS 16 // reference uses 256; microcontrollers have few sockets
+#if defined(CONFIG_HS_BIRTHDAY_SOCKETS)
+#define HS_BIRTHDAY_SOCKETS CONFIG_HS_BIRTHDAY_SOCKETS
+#elif defined(ESP_PLATFORM)
+#define HS_BIRTHDAY_SOCKETS 16 // bounded by CONFIG_LWIP_MAX_SOCKETS
+#else
+#define HS_BIRTHDAY_SOCKETS 256
+#endif
 #endif
 
 static const uint8_t HOLEPUNCH_MSG[1] = {0};
@@ -104,6 +116,12 @@ void hs__puncher_nat_add(hs_puncher_t *p, const hs_addr_t *addr, const hs_addr_t
     update_firewall(p);
     update_addresses(p);
   }
+  {
+    char h[16];
+    hs_addr_host_str(addr, h);
+    HS_LOG("puncher %p (%s): sample %s:%u sampled=%d firewall=%u\n", (void *) p, p->initiator ? "client" : "server", h,
+           addr->port, p->sampled, p->firewall);
+  }
   if (p->firewall == HS_FIREWALL_CONSISTENT || p->firewall == HS_FIREWALL_OPEN || p->sampled >= MIN_SAMPLES) {
     resolve_analysis(p);
   }
@@ -175,8 +193,23 @@ static void close_birthday(hs_puncher_t *p, hs_udp_t *keep) {
   }
 }
 
+// A stream took over one of this puncher's sockets (main or birthday): detach it so that
+// destroying the puncher leaves it open.
+void hs__puncher_adopt_socket(hs_puncher_t *p, hs_udp_t *sock) {
+  if (sock == p->socket) p->connected = true; // keeps the main socket open on destroy
+  for (int i = 0; i < HS_BIRTHDAY_SOCKETS; i++) {
+    if (birthday[i] == sock) birthday[i] = NULL;
+  }
+  if (sock->data2 == p) sock->data2 = NULL;
+}
+
 static void puncher_on_message(hs_puncher_t *p, hs_udp_t *sock, const hs_addr_t *from) {
   if (p->destroyed) return;
+  {
+    char h[16];
+    hs_addr_host_str(from, h);
+    HS_LOG("puncher %p (%s): probe from %s:%u\n", (void *) p, p->initiator ? "client" : "server", h, from->port);
+  }
   if (!p->initiator) {
     hs_udp_send(sock, from, HOLEPUNCH_MSG, 1, 0);
     return;
@@ -220,6 +253,13 @@ bool hs__puncher_punch(hs_puncher_t *p) {
 
   uint32_t local = coerce(p->firewall);
   uint32_t remote = coerce(p->remote_firewall);
+  HS_LOG("puncher %p (%s): punch local=%u remote=%u nremote=%d\n", (void *) p, p->initiator ? "client" : "server",
+         local, remote, p->nremote);
+  for (int i = 0; i < p->nremote; i++) {
+    char h[16];
+    hs_addr_host_str(&p->remote_addresses[i].addr, h);
+    HS_LOG("  remote %s:%u verified=%d\n", h, p->remote_addresses[i].addr.port, p->remote_addresses[i].verified);
+  }
   int verified = -1;
   for (int i = 0; i < p->nremote; i++) {
     if (p->remote_addresses[i].verified) {
@@ -280,6 +320,7 @@ static int punch_mode_of(hs_puncher_t *p) {
 }
 
 static void punch_failed(hs_puncher_t *p) {
+  HS_LOG("puncher %p: punch failed\n", (void *) p);
   p->punching = false;
   if (!p->connected) {
     void (*cb)(hs_puncher_t *) = p->on_abort;

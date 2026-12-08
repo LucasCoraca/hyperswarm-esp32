@@ -292,6 +292,7 @@ void hs__puncher_nat_add(hs_puncher_t *p, const hs_addr_t *addr, const hs_addr_t
 bool hs__puncher_punch(hs_puncher_t *p);
 void hs__puncher_open_session(hs_puncher_t *p, const hs_addr_t *addr);
 void hs__puncher_ping(hs_puncher_t *p, const hs_addr_t *addr);
+void hs__puncher_adopt_socket(hs_puncher_t *p, hs_udp_t *sock);
 bool hs__is_bogon(uint32_t host);
 bool hs__is_private(uint32_t host);
 bool hs__is_reserved(uint32_t host);
