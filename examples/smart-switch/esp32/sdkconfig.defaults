@@ -1,0 +1,11 @@
+# Wi-Fi credentials: idf.py menuconfig -> Example Connection Configuration
+CONFIG_EXAMPLE_CONNECT_WIFI=y
+CONFIG_EXAMPLE_CONNECT_IPV6=n
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+# HyperDHT needs more sockets than the default 10: DHT + LAN beacon + one per connection +
+# birthday sockets for random NATs (HS_BIRTHDAY_SOCKETS)
+CONFIG_LWIP_MAX_SOCKETS=32
+CONFIG_LWIP_MAX_UDP_PCBS=32
+CONFIG_HS_BIRTHDAY_SOCKETS=16
+CONFIG_LWIP_UDP_RECVMBOX_SIZE=32
+CONFIG_COMPILER_OPTIMIZATION_PERF=y

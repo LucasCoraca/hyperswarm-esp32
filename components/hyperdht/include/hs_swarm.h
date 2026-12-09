@@ -106,6 +106,8 @@ int hs_swarm_join(hs_swarm_t *sw, const uint8_t topic[32], bool server, bool cli
 void hs_swarm_leave(hs_swarm_t *sw, const uint8_t topic[32]);
 // Runs a lookup/announce round for every topic now.
 void hs_swarm_refresh(hs_swarm_t *sw);
+// Leaves every topic and closes every connection (conn_cb.on_close(c, 0) runs for open ones),
+// then the server. Call before hs_hyperdht_destroy.
 void hs_swarm_destroy(hs_swarm_t *sw);
 
 #endif

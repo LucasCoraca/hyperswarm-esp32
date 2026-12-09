@@ -1,0 +1,25 @@
+menu "Smart switch"
+    config SWITCH_HOME
+        string "Home secret"
+        default "change-me"
+        help
+            Devices and controllers with the same secret find each other (the topic is
+            BLAKE2b-256 of it). Who may actually connect is decided by SWITCH_ALLOWED.
+
+    config SWITCH_ALLOWED
+        string "Allowed controller public keys"
+        default ""
+        help
+            Comma separated 64-character hex public keys. Empty: anyone who knows the home
+            secret may control the switch (fine for a first test, not for a real home).
+
+    config SWITCH_BOOTSTRAP
+        string "DHT bootstrap node (ip:port)"
+        default ""
+        help
+            Empty: the public HyperDHT bootstrap nodes.
+
+    config SWITCH_GPIO
+        int "Output GPIO (relay or LED)"
+        default 2
+endmenu

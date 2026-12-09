@@ -23,7 +23,18 @@ What it does:
   an encrypted broadcast beacon and connect directly, with or without Internet access. A
   small Node adapter ([js/hs-lan.js](js/hs-lan.js)) gives Hyperswarm the same behaviour.
 
-The protocol notes this was built from are in [docs/PROTOCOL.md](docs/PROTOCOL.md).
+## Documentation
+
+| | |
+| --- | --- |
+| [Getting started](docs/getting-started.md) | build, run two peers, use it in an ESP-IDF project |
+| [API reference](docs/api.md) | every public function, callback and error code |
+| [Configuration](docs/configuration.md) | Kconfig options, memory and socket budget |
+| [Architecture](docs/architecture.md) | source map, event loop, threading, connection lifecycle |
+| [LAN discovery](docs/lan-discovery.md) | beacon format, offline behaviour, the Node adapter |
+| [Testing](docs/testing.md) | interop tests, NAT testbed, QEMU scenarios, results |
+| [Protocol notes](docs/PROTOCOL.md) | wire formats as implemented |
+| [Smart switch example](examples/smart-switch/README.md) | a complete app for Linux and ESP32 |
 
 ## Layout
 
@@ -37,6 +48,8 @@ esp32/hs-node/            ESP-IDF firmware that runs hs_cli commands received ov
 js/hs-lan.js              LAN discovery for Node Hyperswarm peers (same beacons as hs_swarm)
 esp32/*.sh                QEMU runners: one node, N pairs behind NATs, mixed mesh, home network
 tests/                    unit + interop tests against Node, NAT testbed (netns + iptables)
+examples/smart-switch/     serverless smart switch (Linux + ESP32), allowlisted controllers
+docs/                     documentation
 ```
 
 ## Using it on an ESP32
@@ -177,6 +190,9 @@ inside a NAT network namespace. Each instance uses about 180 MB RAM.
   local Node testnet. The code paths are the same, but Wi-Fi latency and real NATs are
   untested.
 - IPv4 only, as HyperDHT is today.
+- Closing a stream has no TIME_WAIT: under heavy loss (25% in `interop_udx.js`), the last ACK
+  is sometimes lost and the remote side reports a timeout after all data has arrived. See
+  [testing](docs/testing.md#results).
 - LAN discovery uses IPv4 broadcast to 255.255.255.255, so it covers one subnet. Networks that
   isolate Wi-Fi clients from each other (common on guest networks) block it.
 - The client does not use the relay addresses from lookup records to skip `FIND_PEER`.

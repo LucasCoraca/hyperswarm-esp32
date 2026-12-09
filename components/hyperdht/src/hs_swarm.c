@@ -539,11 +539,15 @@ void hs_swarm_destroy(hs_swarm_t *sw) {
     if (r->ctx == sw) hs_dht_request_cancel(r);
     r = next;
   }
+  // close every connection; open ones get the application's on_close (err 0), so it can free
+  // what it attached to them
   while (sw->npeers > 0) {
     hs_conn_t *c = sw->peers[0].conn;
-    peer_remove_conn(sw, c);
-    c->swarm = NULL;
-    hs_conn_destroy(c);
+    if (c->state == HS_CONN_CLOSED) {
+      peer_remove_conn(sw, c);
+      continue;
+    }
+    hs_conn_destroy(c); // w_close removes it from the peer table
   }
   if (sw->server) {
     hs_server_close(sw->server);

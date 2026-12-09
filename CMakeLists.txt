@@ -24,3 +24,7 @@ foreach(t ${TOOL_SRC})
   add_executable(${n} ${t})
   target_link_libraries(${n} hyperdht)
 endforeach()
+# examples
+add_executable(smart_switch examples/smart-switch/switch.c examples/smart-switch/linux_main.c)
+target_include_directories(smart_switch PRIVATE examples/smart-switch)
+target_link_libraries(smart_switch hyperdht)
